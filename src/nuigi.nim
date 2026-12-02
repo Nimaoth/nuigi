@@ -4863,8 +4863,24 @@ proc resolveCustomRenderCommand(b: var UiBuilder, cmd: UiRenderCommand,
     result.vertexData = vertices.data
     result.vertexCoordinatesLocal = false
 
+proc pushMeshRenderCommand(b: var UiBuilder, layerIndex: int32,
+    command: sink UiRenderCommand, clipStack: seq[UiClipRect]) =
+  if command.kind == CmdRawVertices and command.vertexData != nil and
+      command.vertexCount > 0:
+    var lower = command.vertexData[0].pos
+    var upper = lower
+    for i in 1 ..< int(command.vertexCount):
+      let pos = command.vertexData[i].pos
+      lower = vec2(min(lower.x, pos.x), min(lower.y, pos.y))
+      upper = vec2(max(upper.x, pos.x), max(upper.y, pos.y))
+    if not clipStack.intersectsClipRect(lower, upper - lower):
+      return
+  b.pushRenderCommand(layerIndex, command, clipStack)
+
 proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedLayoutIndex: int32, clipStack: var seq[UiClipRect], transformStack: var seq[UiAffine2]) =
   prof("buildMeshRenderCommands")
+  if clipStack.len > 0 and clipStack[^1].isEmpty:
+    return
   let n = b.frame.nodes[idx].addr
   let layerIndex = if n.layerIndex >= 0: n.layerIndex else: inheritedLayoutIndex
   let absPos = vec2(ox + n.pos.x, oy + n.pos.y)
@@ -4876,18 +4892,25 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
     max(0.0'f32, absSize.y - nodeStyle.paddingY * 2),
   )
 
+  var transform = transformStack[^1]
   if n.transformIndex >= 0:
     let nodeTransform = b.nodeTransform(n)
-    let nextTransform = applyNodeRenderTransform(
-      transformStack[^1],
+    transform = applyNodeRenderTransform(
+      transform,
       absPos + vec2(n.size.x * nodeTransform.pivot.x, n.size.y * nodeTransform.pivot.y),
       nodeTransform.offset,
       nodeTransform.rotation,
       nodeTransform.scale,
     )
-    transformStack.add nextTransform
-
-  let transform = transformStack[^1]
+  let masksChildren = MaskChildren in n.flags
+  if masksChildren:
+    let fringe = max(0.0'f32, b.antialiasMeshWidth) * 0.5'f32
+    let bounds = transformedRectAabb(transform, absPos - vec2(fringe),
+      absSize + vec2(fringe * 2))
+    if not clipStack.intersectsClipRect(bounds.pos, bounds.size):
+      return
+  if n.transformIndex >= 0:
+    transformStack.add transform
 
   if UseCachedTexture in n.flags:
     let cache = b.widgetCaches.getOrQuit(n.id.uint64)
@@ -4899,7 +4922,7 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
     for i, corner in corners:
       vertices[i] = UiVertex(pos: transform * points[corner], uv: uvs[corner],
         color: rgba(1, 1, 1, 1))
-    b.pushRenderCommand(layerIndex, UiRenderCommand(kind: CmdRawVertices,
+    b.pushMeshRenderCommand(layerIndex, UiRenderCommand(kind: CmdRawVertices,
       nodeIndex: idx.int32, imageId: cache.image, vertexData: vertices.data,
       vertexCount: 6, premultipliedAlpha: true), clipStack)
     if n.transformIndex >= 0 and transformStack.len > 1:
@@ -4917,21 +4940,20 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
       for n in 0..<vertexCount:
         vertexData[n].pos = transform * vertexData[n].pos
     if vertexData != nil and vertexCount > 0:
-      b.pushRenderCommand(layerIndex, UiRenderCommand(
+      b.pushMeshRenderCommand(layerIndex, UiRenderCommand(
         kind: CmdRawVertices,
         nodeIndex: idx.int32,
         vertexData: vertexData,
         vertexCount: vertexCount.int32,
       ), clipStack)
 
-  let masksChildren = MaskChildren in n.flags
   if masksChildren:
     let clipAabb = transformedRectAabb(transform, contentOrigin, contentSize)
     var clipRect = UiClipRect(x: clipAabb.pos.x, y: clipAabb.pos.y, w: clipAabb.size.x, h: clipAabb.size.y)
     if clipStack.len > 0:
       clipRect = intersectClipRect(clipStack[^1], clipRect)
     clipStack.add clipRect
-    b.pushRenderCommand(layerIndex, UiRenderCommand(
+    b.pushMeshRenderCommand(layerIndex, UiRenderCommand(
       kind: CmdClipPush,
       nodeIndex: idx.int32,
       pos: clipAabb.pos,
@@ -4963,7 +4985,7 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
       let (vertexData, vertexCount, meshMode) = b.buildTextMesh(
         arrangement[], contentOrigin, screenOffset, nodeText.textColor, transform, requestedMode)
       if vertexData != nil and vertexCount > 0:
-        b.pushRenderCommand(layerIndex, UiRenderCommand(
+        b.pushMeshRenderCommand(layerIndex, UiRenderCommand(
           kind: CmdRawVertices,
           nodeIndex: idx.int32,
           vertexData: vertexData,
@@ -4987,7 +5009,7 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
       if vertexData != nil and vertexCount > 0:
         for vertexIndex in 0 ..< vertexCount:
           vertexData[vertexIndex].pos = transform * vertexData[vertexIndex].pos
-        b.pushRenderCommand(layerIndex, UiRenderCommand(
+        b.pushMeshRenderCommand(layerIndex, UiRenderCommand(
           kind: CmdRawVertices,
           nodeIndex: idx.int32,
           vertexData: vertexData,
@@ -4996,7 +5018,7 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
 
   for cmd in b.nodeCustomCommands(n)[]:
     let outCmd = b.resolveCustomRenderCommand(cmd, idx, contentOrigin, transform)
-    b.pushRenderCommand(layerIndex, outCmd, clipStack)
+    b.pushMeshRenderCommand(layerIndex, outCmd, clipStack)
 
   for childIdx in b.children(idx):
     if b.frame.nodes[childIdx].renderParent < 0:
@@ -5021,7 +5043,7 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
     let nodeText = b.nodeText(idx)
     let maxWidth = if WrapText in n.flags: contentSize.x else: -1.0'f32
     let arrangement = b.getTextArrangement(nodeText, maxWidth)
-    b.pushRenderCommand(layerIndex, UiRenderCommand(
+    b.pushMeshRenderCommand(layerIndex, UiRenderCommand(
       kind: CmdClipPop,
       nodeIndex: idx.int32,
     ), clipStack)
@@ -5038,7 +5060,7 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
       for n in 0..<vertexCount:
         vertexData[n].pos = transform * vertexData[n].pos
     if vertexData != nil and vertexCount > 0:
-      b.pushRenderCommand(layerIndex, UiRenderCommand(
+      b.pushMeshRenderCommand(layerIndex, UiRenderCommand(
         kind: CmdRawVertices,
         nodeIndex: idx.int32,
         vertexData: vertexData,
@@ -5051,7 +5073,11 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
 
 proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedLayoutIndex: int32, clipStack: var seq[UiClipRect]) =
   var transformStack: seq[UiAffine2] = @[identityAffine2()]
+  let initialClipDepth = clipStack.len
+  if initialClipDepth == 0:
+    clipStack.add UiClipRect(w: b.frameCtx.viewportSize.x, h: b.frameCtx.viewportSize.y)
   b.buildMeshRenderCommands(idx, ox, oy, inheritedLayoutIndex, clipStack, transformStack)
+  clipStack.setLen(initialClipDepth)
 
 proc buildRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedLayoutIndex: int32, clipStack: var seq[UiClipRect]) =
   prof("buildRenderCommands")
@@ -5257,7 +5283,7 @@ proc prepareWidgetCaches(b: var UiBuilder, meshCommands: bool): seq[UiRenderComm
     # Capture in local coordinates without the root transform or ancestor clips.
     let transformIndex = b.frame.nodes[idx].transformIndex
     b.frame.nodes[idx].transformIndex = 0
-    var clips: seq[UiClipRect] = @[]
+    var clips: seq[UiClipRect] = @[UiClipRect(w: pixels.x, h: pixels.y)]
     let prevCaptureDepth = b.cacheCaptureDepth
     let prevCaptureOpaqueLcd = b.cacheCaptureOpaqueLcd
     inc b.cacheCaptureDepth
