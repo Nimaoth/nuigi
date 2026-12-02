@@ -10,6 +10,7 @@ include nuigi/util/compat2
 
 const
   defaultFontAtlasSize* = 2048
+  defaultFontAtlasHeight* = 128
   defaultMaxFontAtlasSize* = 8192
 
 type
@@ -43,7 +44,7 @@ type
 proc initFontAtlas*(atlas: var FontAtlas, maxFontAtlasSize: int = defaultMaxFontAtlasSize) {.raises: [].} =
   atlas.maxSize = max(1, maxFontAtlasSize)
   atlas.width = min(defaultFontAtlasSize, atlas.maxSize)
-  atlas.height = min(defaultFontAtlasSize, atlas.maxSize)
+  atlas.height = min(defaultFontAtlasHeight, atlas.maxSize)
   atlas.packX = 0
   atlas.packY = 0
   atlas.packRowH = 0
@@ -90,10 +91,10 @@ proc clearFontAtlasDirty*(atlas: var FontAtlas) {.raises: [].} =
   atlas.dirtyMaxY = 0
 
 func canGrowFontAtlas*(atlas: FontAtlas): bool {.inline, raises: [].} =
-  atlas.width < atlas.maxSize or atlas.height < atlas.maxSize
+  atlas.height < atlas.maxSize
 
 func nextFontAtlasSize*(atlas: FontAtlas): tuple[width, height: int] {.inline, raises: [].} =
-  (min(atlas.width * 2, atlas.maxSize), min(atlas.height * 2, atlas.maxSize))
+  (atlas.width, atlas.height + min(atlas.height, atlas.maxSize - atlas.height))
 
 func glyphCacheKey(glyphId: uint32, subpixelPhase: int): uint64 {.inline, raises: [].} =
   (glyphId.uint64 shl 2) or subpixelPhase.uint64
@@ -145,9 +146,13 @@ proc packGlyphLocation*(atlas: var FontAtlas, fontIndex: int, glyphId: uint32, f
   if gw <= 0 or gh <= 0:
     echo "d"
     return nil
-  if gw > atlas.width or gh > atlas.height:
-    atlas.needsResize = atlas.canGrowFontAtlas()
-    atlas.needsReset = atlas.needsReset or atlas.needsResize
+  if gw > atlas.width:
+    echo "Glyph width ", gw, " exceeds font atlas width ", atlas.width
+    return nil
+  if gh > atlas.height:
+    if atlas.canGrowFontAtlas():
+      atlas.needsResize = true
+      atlas.needsReset = true
     echo "a"
     return nil
   if atlas.packX + gw > atlas.width:

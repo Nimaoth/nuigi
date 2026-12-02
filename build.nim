@@ -283,11 +283,32 @@ proc generateAccessKitBindings() =
   requireProgram("python", "Install Python 3 and run `pip install clang`.")
   shell "python tools/generate_accesskit_bindings.py"
 
+proc enableFreetypeSubpixelRendering() =
+  # FreeType ships ftoption.h with ClearType-style subpixel rendering disabled.
+  # Enable it so FT_RENDER_MODE_LCD rasterizes at subpixel resolution with
+  # instant LCD filtering (and FT_Library_SetLcdFilter works); without it LCD
+  # mode only boxes coverage at pixel resolution, which leaves thin stems
+  # tinted instead of solid. Patch the source header and any CMake-generated
+  # copies so existing build directories pick the option up without a
+  # reconfigure.
+  const commented = "/* #define FT_CONFIG_OPTION_SUBPIXEL_RENDERING */"
+  const enabled = "#define FT_CONFIG_OPTION_SUBPIXEL_RENDERING"
+  var headers = @["vendor/freetype/include/freetype/config/ftoption.h"]
+  for buildDir in ["build/freetype", "build/freetype_static", "build/freetype_nimony_static"]:
+    headers.add buildDir & "/include/freetype/config/ftoption.h"
+  for header in headers:
+    if fileExists(header):
+      let content = readFile(header)
+      if content.contains(commented):
+        writeFile(header, content.replace(commented, enabled))
+        echo "Enabled FT_CONFIG_OPTION_SUBPIXEL_RENDERING in ", header
+
 proc buildFreetype(debug = false) =
   echo "buildFreetype"
   createDir("vendor")
   if not dirExists("vendor/freetype"):
     shell("git clone https://gitlab.freedesktop.org/freetype/freetype.git", "vendor")
+  enableFreetypeSubpixelRendering()
   let mode = if debug: "Debug" else: "Release"
   when defined(windows):
     shell &"\"{findMsBuild()}\" -t:Rebuild -p:Configuration={mode} -p:Platform=x64 MSBuild.sln", "vendor/freetype"
@@ -306,6 +327,7 @@ proc buildFreetypeStatic() =
   createDir("vendor")
   if not dirExists("vendor/freetype"):
     shell("git clone https://gitlab.freedesktop.org/freetype/freetype.git", "vendor")
+  enableFreetypeSubpixelRendering()
 
   requireProgram("cmake", "Install CMake to build FreeType.")
   let buildDir = "build/freetype_static"
@@ -321,6 +343,7 @@ proc buildFreetypeStaticNimony() =
   createDir("vendor")
   if not dirExists("vendor/freetype"):
     shell("git clone https://gitlab.freedesktop.org/freetype/freetype.git", "vendor")
+  enableFreetypeSubpixelRendering()
 
   requireProgram("cmake", "Install CMake to build FreeType.")
   requireProgram("ninja", "Install Ninja to build FreeType for Nimony.")
@@ -576,6 +599,54 @@ proc buildFontWrappingTest(compiler: NimCompiler) =
     )
   else:
     echo "not implemented"
+
+proc buildFontSubpixelTest(compiler: NimCompiler) =
+  echo "buildFontSubpixelTest"
+  let passthroughArgs = passthroughArgs.join(" ")
+  case compiler
+  of Nim2:
+    shellCapture(
+      nimCommand(&"c -r -o:bin/font-subpixel-test-nim.exe --cc:clang --stackTrace:on --lineTrace:on --d:debug --d:nuiNoHarfbuzz --d:freetypeStatic --passL:-Lbuild --path:src {passthroughArgs} tests/font_subpixel_test.nim"),
+      "font-subpixel-test-nim2"
+    )
+  of Nimony:
+    let freetypeLink =
+      when defined(windows):
+        buildFreetypeStaticNimony()
+        "--passL:-Lbuild/freetype_nimony_static --passL:-Lbuild"
+      else:
+        "--passL:-Lbuild"
+    shellCapture(
+      &"nimony c -r -o:bin/font-subpixel-test-nimony.exe --d:nuiNoHarfbuzz --d:freetypeStatic {freetypeLink} --path:src {passthroughArgs} tests/font_subpixel_test.nim",
+      "font-subpixel-test-nimony"
+    )
+  else:
+    echo "not implemented"
+
+proc buildFontLcdGpuTest(compiler: NimCompiler) =
+  echo "buildFontLcdGpuTest"
+  let passthroughArgs = passthroughArgs.join(" ")
+  createDir("build")
+  createDir("bin")
+  case compiler
+  of Nim2:
+    shellCapture(
+      nimCommand(&"c -r -o:bin/font-lcd-gpu-test-nim.exe --cc:clang --stackTrace:on --lineTrace:on --d:debug -d:freetypeStatic -d:sdl3 --nimcache:build/nimcache-lcd-gpu --passL:-Lbuild --path:src {passthroughArgs} tests/font_lcd_gpu_test.nim"),
+      "font-lcd-gpu-test-nim2"
+    )
+  of Nimony:
+    let freetypeLink =
+      when defined(windows):
+        buildFreetypeStaticNimony()
+        "--passL:-Lbuild/freetype_nimony_static --passL:-Lbuild"
+      else:
+        "--passL:-Lbuild"
+    shellCapture(
+      &"nimony c -r -o:bin/font-lcd-gpu-test-nimony.exe --cc:gcc -d:freetypeStatic -d:sdl3 --nimcache:build/nimcache-lcd-gpu-nimony {freetypeLink} --path:src {passthroughArgs} tests/font_lcd_gpu_test.nim",
+      "font-lcd-gpu-test-nimony"
+    )
+  else:
+    quit("font-lcd-gpu-test supports --nim2 and --nimony", 1)
 
 proc buildTextFieldTest(compiler: NimCompiler) =
   let passthroughArgs = passthroughArgs.join(" ")
@@ -915,6 +986,7 @@ proc main() =
     buildFocusTest(compiler)
     buildTerminalTest(compiler)
     buildFontWrappingTest(compiler)
+    buildFontSubpixelTest(compiler)
     buildTreeTableRefreshTest(compiler)
     buildTreeTableRefreshBench(compiler)
     buildFileSystemCursorBench(compiler)
@@ -927,6 +999,12 @@ proc main() =
 
   of "font-wrapping-test":
     buildFontWrappingTest(compiler)
+
+  of "font-subpixel-test":
+    buildFontSubpixelTest(compiler)
+
+  of "font-lcd-gpu-test":
+    buildFontLcdGpuTest(compiler)
 
   of "textfield-test":
     buildTextFieldTest(compiler)

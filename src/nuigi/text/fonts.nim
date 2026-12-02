@@ -40,16 +40,25 @@ when not defined(nimony):
 
 const
   defaultFontAtlasSize* = 2048
+  defaultFontAtlasHeight* = 128
   defaultMaxFontAtlasSize* = 8192
   defaultGlyphPackingBudgetNs* = 4_000_000'u64
   defaultTextMeshCacheCapacity* = 2048
   glyphSubpixelPhases = 4
   glyphSubpixelStep26Dot6 = 64 div glyphSubpixelPhases
+  # FreeType's default LCD filter weights (ft_lcd_default_weights, sum = 256),
+  # used when the library was built without FT_CONFIG_OPTION_SUBPIXEL_RENDERING
+  # and cannot filter. The sum must stay 256: `acc shr 8` would otherwise
+  # exceed 255 and wrap around when stored as uint8.
+  lcdSoftwareFilterWeights = [0x08'u8, 0x4D'u8, 0x56'u8, 0x4D'u8, 0x08'u8]
 
 type
   FontRenderFlag* {.pure.} = enum
     SubpixelPhasing
     PixelSnapping
+    LcdSubpixel ## Rasterize glyphs with per-channel RGB coverage for striped
+      ## RGB subpixel displays (FT_RENDER_MODE_LCD). Opt-in: assumes the
+      ## target display has horizontal RGB subpixels.
 
   FontRenderFlags* = set[FontRenderFlag]
 
@@ -99,6 +108,9 @@ type
   TextMesh* = object
     data*: ptr UncheckedArray[TextMeshVertex]
     count*: int
+    mode*: UiTextRenderMode
+      ## Effective compositing mode of the emitted vertices. May differ from
+      ## the requested mode when a fallback applied (transform, color glyphs).
 
   TextMeshCacheEntry {.acyclic.} = ref object
     key: uint64
@@ -140,6 +152,7 @@ type
     textMeshCacheTick: uint64
     glyphAdvanceCache: Table[(int, int, FT_UInt), cfloat] # (fontIndex, sizeIdx, glyphIndex) -> advance
     fontFamilies: Table[string, array[4, FontId]] # normalized family name -> font per style
+    lcdFilterInFreeType: bool # FreeType applies the LCD filter itself when true
     fontLibrary*: FT_Library
 
 const noFontStyleVariants = [-1'i16, -1'i16, -1'i16, -1'i16]
@@ -199,13 +212,14 @@ proc clearFontAtlasDirty*(r: var FontRender) {.raises: [].} =
   r.fontAtlasDirtyMaxY = 0
 
 func canGrowFontAtlas*(r: FontRender): bool {.inline.} =
-  r.fontAtlasWidth < r.maxFontAtlasSize or r.fontAtlasHeight < r.maxFontAtlasSize
+  r.fontAtlasHeight < r.maxFontAtlasSize
 
 func nextFontAtlasSize*(r: FontRender): tuple[width, height: int] {.inline.} =
-  (min(r.fontAtlasWidth * 2, r.maxFontAtlasSize), min(r.fontAtlasHeight * 2, r.maxFontAtlasSize))
+  (r.fontAtlasWidth, r.fontAtlasHeight + min(r.fontAtlasHeight, r.maxFontAtlasSize - r.fontAtlasHeight))
 
-func glyphCacheKey(glyphIndex: FT_UInt, subpixelPhase: int, textFlags: UiTextFlags = {}): uint64 {.inline.} =
-  (glyphIndex.uint64 shl 6) or (subpixelPhase.uint64 shl 4) or textFlagBits(textFlags)
+func glyphCacheKey(glyphIndex: FT_UInt, subpixelPhase: int, textFlags: UiTextFlags = {}, lcd: bool = false): uint64 {.inline.} =
+  (glyphIndex.uint64 shl 7) or (if lcd: 1'u64 shl 6 else: 0'u64) or
+    (subpixelPhase.uint64 shl 4) or textFlagBits(textFlags)
 
 proc beginFontRenderFrame*(r: var FontRender) {.inline, raises: [].} =
   r.glyphPackingTimeNs = 0
@@ -410,14 +424,21 @@ when useHarfbuzz:
 
     0
 
-proc getPackedGlyphPtr(r: var FontRender, fontIndex: int, glyphIndex: FT_UInt, fontSize, subpixelPhase: int, textFlags: UiTextFlags = {}): ptr PackedChar {.raises: [].} =
+func fontUsesLcd(r: FontRender, fontIndex: int, lcd: bool): bool {.inline, raises: [].} =
+  lcd and not r.fonts[fontIndex].hasColor
+
+func fontHasColor*(r: FontRender, fontIndex: int): bool {.inline, raises: [].} =
+  ## Whether the loaded face carries color (e.g. emoji) glyphs.
+  fontIndex >= 0 and fontIndex < r.fonts.len and r.fonts[fontIndex].hasColor
+
+proc getPackedGlyphPtr(r: var FontRender, fontIndex: int, glyphIndex: FT_UInt, fontSize, subpixelPhase: int, textFlags: UiTextFlags = {}, lcd: bool = false): ptr PackedChar {.raises: [].} =
   if fontIndex < 0 or fontIndex >= r.fonts.len:
     return nil
   assert r.fonts[fontIndex].children.len == 0
   if fontSize < 0 or fontSize >= r.fonts[fontIndex].sized.sizedData.len:
     return nil
   let slot = r.fonts[fontIndex].sized.sizedData[fontSize].addr
-  let key = glyphCacheKey(glyphIndex, subpixelPhase, textFlags)
+  let key = glyphCacheKey(glyphIndex, subpixelPhase, textFlags, r.fontUsesLcd(fontIndex, lcd))
   if not onRaiseQuit(slot.glyphIndexChars.hasKey(key)):
     return nil
   try:
@@ -425,15 +446,24 @@ proc getPackedGlyphPtr(r: var FontRender, fontIndex: int, glyphIndex: FT_UInt, f
   except:
     return nil
 
+func ftBitmapPixelWidth(bm: FT_Bitmap): int {.inline, raises: [].} =
+  # LCD bitmaps carry one coverage byte per subpixel (3 bytes per pixel).
+  if bm.pixel_mode == uint8(FT_PIXEL_MODE_LCD): bm.width.int div 3
+  else: bm.width.int
+
 proc packFtGlyph(r: var FontRender, bm: FT_Bitmap, outX, outY: var int): bool {.raises: [].} =
   let pad: int = 1
-  let w = bm.width.int + pad
+  let w = ftBitmapPixelWidth(bm) + pad
   let h = bm.rows.int + pad
   if w <= 0 or h <= 0:
     return false
-  if w > r.fontAtlasWidth or h > r.fontAtlasHeight:
-    r.fontAtlasNeedsResize = r.canGrowFontAtlas()
-    r.fontAtlasNeedsReset = r.fontAtlasNeedsResize
+  if w > r.fontAtlasWidth:
+    echo "Glyph width ", w, " exceeds font atlas width ", r.fontAtlasWidth
+    return false
+  if h > r.fontAtlasHeight:
+    if r.canGrowFontAtlas():
+      r.fontAtlasNeedsResize = true
+      r.fontAtlasNeedsReset = true
     return false
   if r.atlasPackX + w > r.fontAtlasWidth:
     r.atlasPackX = 0
@@ -480,8 +510,46 @@ proc ftBitmapRgbaAt(bm: FT_Bitmap, x, y: int): array[4, uint8] {.raises: [].} =
     let a = src[rowOffset + x]
     result = [255'u8, 255'u8, 255'u8, a]
 
+proc blitFtLcdGlyph(r: var FontRender, px, py: int, bm: FT_Bitmap) {.raises: [].} =
+  # FT_PIXEL_MODE_LCD: the bitmap is 3x wider than the glyph, one coverage
+  # byte per RGB subpixel. Store the coverage in the atlas RGB channels and
+  # the max coverage in alpha so component-wise color modulation keeps the
+  # subpixel detail.
+  let src = cast[ptr UncheckedArray[uint8]](bm.buffer)
+  let width = bm.width.int
+  let logicalWidth = width div 3
+  for row in 0 ..< bm.rows.int:
+    let rowOffset = row * bm.pitch.int
+    for col in 0 ..< logicalWidth:
+      var coverage = [0'u8, 0'u8, 0'u8]
+      for channel in 0 ..< 3:
+        let center = col * 3 + channel
+        var value: int
+        if r.lcdFilterInFreeType:
+          value = src[rowOffset + center].int
+        else:
+          # Apply FreeType's default 5-tap LCD filter across the interleaved
+          # subpixel samples; coverage outside the bitmap is zero.
+          var acc = 0
+          for k in 0 ..< 5:
+            let sx = center + k - 2
+            if sx >= 0 and sx < width:
+              acc += lcdSoftwareFilterWeights[k].int * src[rowOffset + sx].int
+          value = min(255, acc shr 8)
+        coverage[channel] = value.uint8
+      let alpha = max(coverage[0], max(coverage[1], coverage[2]))
+      let dstIdx = ((py + row) * r.fontAtlasWidth + (px + col)) * 4
+      if dstIdx >= 0 and dstIdx + 3 < r.fontAtlasPixels.len:
+        r.fontAtlasPixels[dstIdx + 0] = coverage[0]
+        r.fontAtlasPixels[dstIdx + 1] = coverage[1]
+        r.fontAtlasPixels[dstIdx + 2] = coverage[2]
+        r.fontAtlasPixels[dstIdx + 3] = alpha
+
 proc blitFtGlyph(r: var FontRender, px, py: int, bm: FT_Bitmap) {.raises: [].} =
   if bm.buffer == nil:
+    return
+  if bm.pixel_mode == uint8(FT_PIXEL_MODE_LCD):
+    r.blitFtLcdGlyph(px, py, bm)
     return
   for row in 0 ..< bm.rows.int:
     for col in 0 ..< bm.width.int:
@@ -497,7 +565,7 @@ proc ensureSizedSlot(fd: var FontData, fontSize: int) {.raises: [].} =
   while fd.sizedData.len <= fontSize:
     fd.sizedData.add(FontDataSized())
 
-proc packFontGlyphOnDemand(r: var FontRender, fontIndex: int, glyphIndex: FT_UInt, fontSize, subpixelPhase: int, textFlags: UiTextFlags = {}) {.raises: [].} =
+proc packFontGlyphOnDemand(r: var FontRender, fontIndex: int, glyphIndex: FT_UInt, fontSize, subpixelPhase: int, textFlags: UiTextFlags = {}, lcd: bool = false) {.raises: [].} =
   if r.fontAtlasPixels.len == 0:
     return
   if fontIndex < 0 or fontIndex >= r.fonts.len:
@@ -509,7 +577,8 @@ proc packFontGlyphOnDemand(r: var FontRender, fontIndex: int, glyphIndex: FT_UIn
 
   r.fonts[fontIndex].sized.ensureSizedSlot(fontSize)
   let slot = r.fonts[fontIndex].sized.sizedData[fontSize].addr
-  let key = glyphCacheKey(glyphIndex, subpixelPhase, textFlags)
+  let useLcd = r.fontUsesLcd(fontIndex, lcd)
+  let key = glyphCacheKey(glyphIndex, subpixelPhase, textFlags, useLcd)
   if onRaiseQuit(slot.glyphIndexChars.hasKey(key)):
     return
   if r.glyphPackingBudgetExhausted():
@@ -530,11 +599,16 @@ proc packFontGlyphOnDemand(r: var FontRender, fontIndex: int, glyphIndex: FT_UIn
   pc.xadvance = face.glyph.advance.x.cfloat / 64.0
   block:
     prof("FT_Render_Glyph")
-    discard FT_Render_Glyph(face.glyph, FT_RENDER_MODE_NORMAL)
+    let renderMode = if useLcd: FT_RENDER_MODE_LCD else: FT_RENDER_MODE_NORMAL
+    discard FT_Render_Glyph(face.glyph, renderMode)
   let bm = face.glyph.bitmap
+  # LCD bitmaps are 3x wider (one byte per subpixel); the atlas stores one
+  # RGBA texel per pixel with the subpixel coverage in RGB, so glyph geometry
+  # and UVs stay 1:1 with screen pixels.
+  let logicalWidth = ftBitmapPixelWidth(bm)
   pc.xoff = face.glyph.bitmap_left.cfloat
   pc.yoff = -face.glyph.bitmap_top.cfloat
-  pc.xoff2 = pc.xoff + bm.width.cfloat
+  pc.xoff2 = pc.xoff + logicalWidth.cfloat
   pc.yoff2 = pc.yoff + bm.rows.cfloat
   if bm.width > 0 and bm.rows > 0:
     var ax = 0
@@ -543,9 +617,9 @@ proc packFontGlyphOnDemand(r: var FontRender, fontIndex: int, glyphIndex: FT_UIn
       blitFtGlyph(r, ax, ay, bm)
       pc.x0 = ax
       pc.y0 = ay
-      pc.x1 = ax + bm.width.int
+      pc.x1 = ax + logicalWidth
       pc.y1 = ay + bm.rows.int
-      r.markFontAtlasDirty(ax, ay, bm.width.int, bm.rows.int)
+      r.markFontAtlasDirty(ax, ay, logicalWidth, bm.rows.int)
 
   slot.glyphIndexChars[key] = pc
 
@@ -1068,9 +1142,12 @@ proc textMeshFlagsBits(flags: FontRenderFlags): uint64 {.inline, raises: [].} =
     result = result or 1'u64
   if FontRenderFlag.PixelSnapping in flags:
     result = result or 2'u64
+  if FontRenderFlag.LcdSubpixel in flags:
+    result = result or 4'u64
 
 proc textMeshCacheKey(arrangement: UiTextArrangement, pos, screenOffset: Vec2,
-    color: UiColor, transform: UiAffine2, flags: FontRenderFlags): uint64 {.raises: [].} =
+    color: UiColor, transform: UiAffine2, flags: FontRenderFlags,
+    mode: UiTextRenderMode): uint64 {.raises: [].} =
   result = 14695981039346656037'u64
   result.mixTextMeshHash(arrangement.fontSize)
   result.mixTextMeshHash(arrangement.contentHash.uint64)
@@ -1079,9 +1156,12 @@ proc textMeshCacheKey(arrangement: UiTextArrangement, pos, screenOffset: Vec2,
   result.mixTextMeshHash(pos.y)
   result.mixTextMeshHash(screenOffset.x)
   result.mixTextMeshHash(screenOffset.y)
-  result.mixTextMeshHash(color.r)
-  result.mixTextMeshHash(color.g)
-  result.mixTextMeshHash(color.b)
+  if mode == UiTextRenderMode.Gray:
+    result.mixTextMeshHash(color.r)
+    result.mixTextMeshHash(color.g)
+    result.mixTextMeshHash(color.b)
+  # LCD meshes carry coverage scaled by the text alpha; the RGB color moves
+  # to per-draw blend constants, so meshes are shared across text colors.
   result.mixTextMeshHash(color.a)
   result.mixTextMeshHash(transform.m00)
   result.mixTextMeshHash(transform.m01)
@@ -1090,6 +1170,7 @@ proc textMeshCacheKey(arrangement: UiTextArrangement, pos, screenOffset: Vec2,
   result.mixTextMeshHash(transform.tx)
   result.mixTextMeshHash(transform.ty)
   result.mixTextMeshHash(flags.textMeshFlagsBits)
+  result.mixTextMeshHash(mode.uint64)
   result.mixTextMeshHash(arrangement.glyphs.len.uint64)
 
 proc cachedTextMesh(r: var FontRender, key: uint64, arrangement: UiTextArrangement,
@@ -1185,14 +1266,47 @@ proc storeTextMesh(r: var FontRender, key: uint64, arrangement: UiTextArrangemen
       entry.vertices[0].addr)
     result.count = entry.vertices.len
 
+func lcdPlacementOk(transform: UiAffine2, screenOffset: Vec2): bool {.inline, raises: [].} =
+  # LCD coverage is aligned to the screen's subpixel grid, so only
+  # translation-only transforms qualify, and the final quad corners must land
+  # on integer pixels. Screen-space snapping guarantees that when the snap
+  # offset equals the transform translation, or when both are integers.
+  const eps = 1e-5'f32
+  if abs(transform.m00 - 1.0'f32) > eps or abs(transform.m11 - 1.0'f32) > eps or
+      abs(transform.m01) > eps or abs(transform.m10) > eps:
+    return false
+  (abs(screenOffset.x - transform.tx) <= eps and
+      abs(screenOffset.y - transform.ty) <= eps) or
+    (abs(screenOffset.x) <= eps and abs(screenOffset.y) <= eps and
+      abs(transform.tx - round(transform.tx)) <= eps and
+      abs(transform.ty - round(transform.ty)) <= eps)
+
 proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
-  pos, screenOffset: Vec2, color: UiColor, transform: UiAffine2): TextMesh {.raises: [].} =
+  pos, screenOffset: Vec2, color: UiColor, transform: UiAffine2,
+  mode: UiTextRenderMode = UiTextRenderMode.Gray): TextMesh {.raises: [].} =
   if arrangement.glyphs.len == 0:
     return TextMesh()
 
-  let cacheKey = textMeshCacheKey(arrangement, pos, screenOffset, color, transform, r.flags)
+  # Resolve the effective per-draw mode. LCD requires the opt-in flag,
+  # pixel-grid placement, and no color (emoji) glyphs: their texels carry
+  # real color instead of coverage and cannot use the coverage blend state.
+  var mode = mode
+  if mode != UiTextRenderMode.Gray:
+    if FontRenderFlag.LcdSubpixel notin r.flags or
+        not lcdPlacementOk(transform, screenOffset):
+      mode = UiTextRenderMode.Gray
+    else:
+      for glyph in arrangement.glyphs:
+        let fontIndex = glyph.fontIndex.int
+        if fontIndex >= 0 and fontIndex < r.fonts.len and
+            r.fonts[fontIndex].hasColor:
+          mode = UiTextRenderMode.Gray
+          break
+
+  let cacheKey = textMeshCacheKey(arrangement, pos, screenOffset, color, transform, r.flags, mode)
   result = r.cachedTextMesh(cacheKey, arrangement, pos, screenOffset, color, transform)
   if result.data != nil:
+    result.mode = mode
     return
 
   prof("buildTextMesh")
@@ -1201,6 +1315,11 @@ proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
   let iph = 1.0'f32 / r.fontAtlasHeight.float32
   var vertexIndex = 0
   var complete = true
+  # LCD vertices carry coverage scaled by the text alpha in RGB and the
+  # scalar coverage times alpha in A; the straight RGB text color is supplied
+  # per draw through blend constants instead.
+  let vertexColor = if mode == UiTextRenderMode.Gray: color
+    else: UiColor(r: color.a, g: color.a, b: color.a, a: color.a)
 
   template emitGlyph(packed: ptr PackedChar, x0, y0: float32) =
     let x1 = x0 + (packed.xoff2 - packed.xoff)
@@ -1213,23 +1332,28 @@ proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
     let p2 = transform * vec2(x1, y1)
     let p3 = transform * vec2(x0, y1)
 
-    vertices[vertexIndex + 0] = TextMeshVertex(pos: p0, uv: vec2(uv0.x, uv0.y), color: color)
-    vertices[vertexIndex + 1] = TextMeshVertex(pos: p1, uv: vec2(uv1.x, uv0.y), color: color)
-    vertices[vertexIndex + 2] = TextMeshVertex(pos: p2, uv: vec2(uv1.x, uv1.y), color: color)
-    vertices[vertexIndex + 3] = TextMeshVertex(pos: p0, uv: vec2(uv0.x, uv0.y), color: color)
-    vertices[vertexIndex + 4] = TextMeshVertex(pos: p2, uv: vec2(uv1.x, uv1.y), color: color)
-    vertices[vertexIndex + 5] = TextMeshVertex(pos: p3, uv: vec2(uv0.x, uv1.y), color: color)
+    vertices[vertexIndex + 0] = TextMeshVertex(pos: p0, uv: vec2(uv0.x, uv0.y), color: vertexColor)
+    vertices[vertexIndex + 1] = TextMeshVertex(pos: p1, uv: vec2(uv1.x, uv0.y), color: vertexColor)
+    vertices[vertexIndex + 2] = TextMeshVertex(pos: p2, uv: vec2(uv1.x, uv1.y), color: vertexColor)
+    vertices[vertexIndex + 3] = TextMeshVertex(pos: p0, uv: vec2(uv0.x, uv0.y), color: vertexColor)
+    vertices[vertexIndex + 4] = TextMeshVertex(pos: p2, uv: vec2(uv1.x, uv1.y), color: vertexColor)
+    vertices[vertexIndex + 5] = TextMeshVertex(pos: p3, uv: vec2(uv0.x, uv1.y), color: vertexColor)
     vertexIndex += 6
 
   if FontRenderFlag.SubpixelPhasing in r.flags:
+    # Quarter-pixel raster phases for grayscale and LCD alike: the outline is
+    # shifted before rasterization (and LCD filtering), while quads stay on
+    # integer screen pixels sampled 1:1 with the nearest sampler. For LCD this
+    # adds sub-pixel horizontal positioning on top of the per-channel coverage.
+    let lcd = mode != UiTextRenderMode.Gray
     for glyph in arrangement.glyphs:
       let fontIndex = glyph.fontIndex.int
       let glyphIndex = FT_UInt(glyph.glyphIndex)
       let targetQuarterX = round((pos.x + glyph.pos.x + screenOffset.x) * glyphSubpixelPhases.float32).int
       let integerPenX = floor(targetQuarterX.float32 / glyphSubpixelPhases.float32).int
       let subpixelPhase = targetQuarterX - integerPenX * glyphSubpixelPhases
-      r.packFontGlyphOnDemand(fontIndex, glyphIndex, arrangement.fontSize.int, subpixelPhase, arrangement.textFlags)
-      let packed = r.getPackedGlyphPtr(fontIndex, glyphIndex, arrangement.fontSize.int, subpixelPhase, arrangement.textFlags)
+      r.packFontGlyphOnDemand(fontIndex, glyphIndex, arrangement.fontSize.int, subpixelPhase, arrangement.textFlags, lcd = lcd)
+      let packed = r.getPackedGlyphPtr(fontIndex, glyphIndex, arrangement.fontSize.int, subpixelPhase, arrangement.textFlags, lcd = lcd)
       if packed == nil:
         complete = false
         continue
@@ -1237,6 +1361,25 @@ proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
         continue
 
       let x0 = integerPenX.float32 - screenOffset.x + packed.xoff
+      let y0 = round(pos.y + glyph.pos.y + screenOffset.y + packed.yoff) - screenOffset.y
+      emitGlyph(packed, x0, y0)
+
+  elif mode != UiTextRenderMode.Gray:
+    # LCD without SubpixelPhasing: raster phase 0 only (no quarter-pixel
+    # variants) and integer screen-pixel placement, sampled 1:1 with the
+    # nearest sampler. The filtered coverage still carries the subpixel detail.
+    for glyph in arrangement.glyphs:
+      let fontIndex = glyph.fontIndex.int
+      let glyphIndex = FT_UInt(glyph.glyphIndex)
+      r.packFontGlyphOnDemand(fontIndex, glyphIndex, arrangement.fontSize.int, 0, arrangement.textFlags, lcd = true)
+      let packed = r.getPackedGlyphPtr(fontIndex, glyphIndex, arrangement.fontSize.int, 0, arrangement.textFlags, lcd = true)
+      if packed == nil:
+        complete = false
+        continue
+      if packed.x0 == packed.x1 or packed.y0 == packed.y1:
+        continue
+
+      let x0 = round(pos.x + glyph.pos.x + screenOffset.x + packed.xoff) - screenOffset.x
       let y0 = round(pos.y + glyph.pos.y + screenOffset.y + packed.yoff) - screenOffset.y
       emitGlyph(packed, x0, y0)
 
@@ -1275,6 +1418,7 @@ proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
   vertices.setLen(vertexIndex)
   result = r.storeTextMesh(cacheKey, arrangement, pos, screenOffset, color, transform,
     vertices, complete)
+  result.mode = mode
 
 proc arrangeText*(r: var FontRender, text: openArray[char], fontSize: float32, fontId: FontId, maxWidth: float32 = -1.0'f32, textFlags: UiTextFlags = {}): UiTextArrangement {.raises: [].} =
   prof("arrangeText")
@@ -1443,7 +1587,7 @@ proc init*(r: var FontRender, flags: FontRenderFlags = {
 
   r.maxFontAtlasSize = max(1, maxFontAtlasSize)
   r.fontAtlasWidth = min(defaultFontAtlasSize, r.maxFontAtlasSize)
-  r.fontAtlasHeight = min(defaultFontAtlasSize, r.maxFontAtlasSize)
+  r.fontAtlasHeight = min(defaultFontAtlasHeight, r.maxFontAtlasSize)
 
   r.fontAtlasPixels = newSeq[uint8](r.fontAtlasWidth * r.fontAtlasHeight * 4)
   r.markFullFontAtlasDirty()
@@ -1456,6 +1600,11 @@ proc init*(r: var FontRender, flags: FontRenderFlags = {
   if FT_Init_FreeType(r.fontLibrary) != 0:
     echo "Failed to initialize FreeType library"
     return false
+
+  # Prefer FreeType's built-in LCD filtering; when the library was built
+  # without FT_CONFIG_OPTION_SUBPIXEL_RENDERING this fails and blitFtLcdGlyph
+  # applies the same default filter in software instead.
+  r.lcdFilterInFreeType = FT_Library_SetLcdFilter(r.fontLibrary, FT_LCD_FILTER_DEFAULT) == 0
 
   echo "Initialized font render"
 

@@ -158,8 +158,10 @@ func contains(rect: CellRect, x, y: int): bool {.inline.} =
 func snapToCell(v: float32): int {.inline.} =
   floor(v + 0.5'f32).int
 
-func cellCenter(x, y: SomeInteger): Vec2 {.inline.} =
+func cellCenter(x, y: int): Vec2 {.inline.} =
   ## Cell `c` shows layout content snapped to `c`, i.e. the range [c - 0.5, c + 0.5).
+  # Concrete int params: Nimony cannot lower `.float32` on a generic
+  # SomeInteger union (see nimony_compat.md).
   vec2(x.float32 + 0.5'f32, y.float32 + 0.5'f32)
 
 proc transformedCellRect(transform: UiAffine2, pos, size: Vec2): CellRect =
@@ -414,9 +416,11 @@ proc putCell(backend: var TerminalBackend, x, y: int, grapheme: string, width: i
 proc blend(dst: TerminalColor, src: UiColor): TerminalColor =
   ## Source-over blend of `src` onto the opaque cell color `dst`.
   let a = clamp(src.a, 0.0'f32, 1.0'f32)
-  proc channel(d: uint8, s: float32): uint8 =
+  # `a` is a parameter, not a capture: Nimony rejects non-closure nested
+  # procs that access outer locals (see nimony_compat.md).
+  proc channel(d: uint8, s: float32, a: float32): uint8 =
     uint8(clamp(round(d.float32 * (1.0'f32 - a) + s * 255.0'f32 * a), 0.0'f32, 255.0'f32))
-  TerminalColor(r: channel(dst.r, src.r), g: channel(dst.g, src.g), b: channel(dst.b, src.b))
+  TerminalColor(r: channel(dst.r, src.r, a), g: channel(dst.g, src.g, a), b: channel(dst.b, src.b, a))
 
 proc fillRect(backend: var TerminalBackend, rect, clip: CellRect, color: UiColor) =
   if color.a <= 0.0'f32:

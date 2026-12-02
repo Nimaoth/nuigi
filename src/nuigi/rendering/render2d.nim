@@ -39,6 +39,21 @@ type
     Linear
     Nearest
 
+  Render2DBlendMode* {.pure.} = enum
+    Standard
+      ## Straight-alpha source: SRC_ALPHA / ONE_MINUS_SRC_ALPHA.
+    Premultiplied
+      ## Premultiplied source: ONE / ONE_MINUS_SRC_ALPHA.
+    Lcd
+      ## LCD subpixel text: the fragment carries coverage scaled by the text
+      ## alpha; CONSTANT_COLOR (the straight text color) / ONE_MINUS_SRC_COLOR
+      ## attenuate the destination per channel. Alpha uses ONE /
+      ## ONE_MINUS_SRC_ALPHA (the vendored SDL GPU has no CONSTANT_ALPHA
+      ## factor); exact for opaque text, scalar approximation otherwise.
+    LcdOpaque
+      ## LCD inside an opaque widget cache: same color factors, but
+      ## ZERO / ONE alpha blending preserves the destination alpha.
+
   Render2DMaterial = object
     id: MaterialId
     fragmentShader: GPUShader
@@ -76,7 +91,8 @@ type
     rawData: ptr Render2DVertex
     materialId: MaterialId
     materialUniform: ArrayView[uint8]
-    premultipliedAlpha: bool
+    blend: Render2DBlendMode
+    blendConstant: FColor
     target, targetMsaa: GPUTexture
     targetWidth, targetHeight: uint32
 
@@ -87,6 +103,8 @@ type
     fragmentShader*: GPUShader
     pipeline*: GPUGraphicsPipeline
     premultipliedPipeline: GPUGraphicsPipeline
+    lcdPipeline: GPUGraphicsPipeline
+    lcdOpaquePipeline: GPUGraphicsPipeline
     pipelineFormat*: GPUTextureFormat
     whiteTexture*: GPUTexture
     whiteSampler*: GPUSampler
@@ -430,19 +448,36 @@ proc buildGraphicsPipeline(
   attrs: ptr UncheckedArray[GPUVertexAttribute],
   numAttrs: uint32,
   sample_count: GPUSampleCount,
-  premultipliedAlpha = false
+  blendMode: Render2DBlendMode = Render2DBlendMode.Standard
 ): GPUGraphicsPipeline =
   var blend = GPUColorTargetBlendState(
-    src_color_blendfactor: if premultipliedAlpha: GPU_BLENDFACTOR_ONE else: GPU_BLENDFACTOR_SRC_ALPHA,
-    dst_color_blendfactor: GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
     color_blend_op: GPU_BLENDOP_ADD,
-    src_alpha_blendfactor: GPU_BLENDFACTOR_ONE,
-    dst_alpha_blendfactor: GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
     alpha_blend_op: GPU_BLENDOP_ADD,
     color_write_mask: 0xF,
     enable_blend: true,
     enable_color_write_mask: false,
   )
+  case blendMode
+  of Render2DBlendMode.Standard:
+    blend.src_color_blendfactor = GPU_BLENDFACTOR_SRC_ALPHA
+    blend.dst_color_blendfactor = GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+    blend.src_alpha_blendfactor = GPU_BLENDFACTOR_ONE
+    blend.dst_alpha_blendfactor = GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+  of Render2DBlendMode.Premultiplied:
+    blend.src_color_blendfactor = GPU_BLENDFACTOR_ONE
+    blend.dst_color_blendfactor = GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+    blend.src_alpha_blendfactor = GPU_BLENDFACTOR_ONE
+    blend.dst_alpha_blendfactor = GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+  of Render2DBlendMode.Lcd:
+    blend.src_color_blendfactor = GPU_BLENDFACTOR_CONSTANT_COLOR
+    blend.dst_color_blendfactor = GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR
+    blend.src_alpha_blendfactor = GPU_BLENDFACTOR_ONE
+    blend.dst_alpha_blendfactor = GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+  of Render2DBlendMode.LcdOpaque:
+    blend.src_color_blendfactor = GPU_BLENDFACTOR_CONSTANT_COLOR
+    blend.dst_color_blendfactor = GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR
+    blend.src_alpha_blendfactor = GPU_BLENDFACTOR_ZERO
+    blend.dst_alpha_blendfactor = GPU_BLENDFACTOR_ONE
   var colorTarget = GPUColorTargetDescription(format: targetFormat, blend_state: blend)
 
   var inputState = GPUVertexInputState(
@@ -499,6 +534,12 @@ proc createPipeline(r: var Render2D, targetFormat: GPUTextureFormat, sample_coun
   if r.premultipliedPipeline != nil:
     releaseGPUGraphicsPipeline(r.device, r.premultipliedPipeline)
     r.premultipliedPipeline = nil
+  if r.lcdPipeline != nil:
+    releaseGPUGraphicsPipeline(r.device, r.lcdPipeline)
+    r.lcdPipeline = nil
+  if r.lcdOpaquePipeline != nil:
+    releaseGPUGraphicsPipeline(r.device, r.lcdOpaquePipeline)
+    r.lcdOpaquePipeline = nil
 
   if r.vertexShader == nil or r.fragmentShader == nil:
     return false
@@ -537,8 +578,17 @@ proc createPipeline(r: var Render2D, targetFormat: GPUTextureFormat, sample_coun
   r.premultipliedPipeline = buildGraphicsPipeline(r.device, r.vertexShader,
     r.fragmentShader, targetFormat, vbDesc,
     cast[ptr UncheckedArray[GPUVertexAttribute]](attrs[0].addr),
-    attrs.len.uint32, sample_count, true)
-  r.pipeline != nil and r.premultipliedPipeline != nil
+    attrs.len.uint32, sample_count, Render2DBlendMode.Premultiplied)
+  r.lcdPipeline = buildGraphicsPipeline(r.device, r.vertexShader,
+    r.fragmentShader, targetFormat, vbDesc,
+    cast[ptr UncheckedArray[GPUVertexAttribute]](attrs[0].addr),
+    attrs.len.uint32, sample_count, Render2DBlendMode.Lcd)
+  r.lcdOpaquePipeline = buildGraphicsPipeline(r.device, r.vertexShader,
+    r.fragmentShader, targetFormat, vbDesc,
+    cast[ptr UncheckedArray[GPUVertexAttribute]](attrs[0].addr),
+    attrs.len.uint32, sample_count, Render2DBlendMode.LcdOpaque)
+  r.pipeline != nil and r.premultipliedPipeline != nil and
+    r.lcdPipeline != nil and r.lcdOpaquePipeline != nil
 
 proc buildMaterialPipeline(r {.byref.}: Render2D, fragmentShader: GPUShader): GPUGraphicsPipeline =
   prof("Render2D.buildMaterialPipeline")
@@ -890,6 +940,12 @@ proc deinitRender2D*(r: var Render2D) =
   if r.premultipliedPipeline != nil:
     releaseGPUGraphicsPipeline(r.device, r.premultipliedPipeline)
     r.premultipliedPipeline = nil
+  if r.lcdPipeline != nil:
+    releaseGPUGraphicsPipeline(r.device, r.lcdPipeline)
+    r.lcdPipeline = nil
+  if r.lcdOpaquePipeline != nil:
+    releaseGPUGraphicsPipeline(r.device, r.lcdOpaquePipeline)
+    r.lcdOpaquePipeline = nil
 
   for id, m in r.materials.mpairs:
     if m.pipeline != nil:
@@ -1036,13 +1092,24 @@ proc uploadFontAtlasGPU*(r: var Render2D): bool =
   r.fontRender[].clearFontAtlasDirty()
   true
 
-proc addCommand(r: var Render2D, start, count: int, textureIndex: int, texture: GPUTexture = nil, sampler: GPUSampler = nil, rawData: ptr Render2DVertex = nil, materialId: MaterialId = 0, materialUniform: ArrayView[uint8] = default(ArrayView[uint8]), premultipliedAlpha = false) =
+func blendModeFor(premultipliedAlpha: bool, textMode: UiTextRenderMode): Render2DBlendMode {.inline.} =
+  case textMode
+  of UiTextRenderMode.Lcd: Render2DBlendMode.Lcd
+  of UiTextRenderMode.LcdOpaque: Render2DBlendMode.LcdOpaque
+  of UiTextRenderMode.Gray:
+    if premultipliedAlpha: Render2DBlendMode.Premultiplied
+    else: Render2DBlendMode.Standard
+
+proc addCommand(r: var Render2D, start, count: int, textureIndex: int, texture: GPUTexture = nil, sampler: GPUSampler = nil, rawData: ptr Render2DVertex = nil, materialId: MaterialId = 0, materialUniform: ArrayView[uint8] = default(ArrayView[uint8]), premultipliedAlpha = false, textMode: UiTextRenderMode = UiTextRenderMode.Gray, blendConstant: FColor = FColor()) =
+  let blend = blendModeFor(premultipliedAlpha, textMode)
   if r.commands.len > 0:
     let last = r.commands[^1].addr
     let requireBindingChange = ((texture != nil and last.customTexture != nil and
       (texture != last.customTexture or sampler != last.customSampler)) or
       last.materialId != materialId or last.materialUniform.len > 0 or materialUniform.len > 0 or
-      last.premultipliedAlpha != premultipliedAlpha)
+      last.blend != blend or
+      (blend in {Render2DBlendMode.Lcd, Render2DBlendMode.LcdOpaque} and
+        last.blendConstant != blendConstant))
     if last.kind == cVertices and not requireBindingChange:
       last.count += count
       r.textureIndices.add (count, textureIndex)
@@ -1063,7 +1130,8 @@ proc addCommand(r: var Render2D, start, count: int, textureIndex: int, texture: 
     rawData: rawData,
     materialId: materialId,
     materialUniform: materialUniform,
-    premultipliedAlpha: premultipliedAlpha,
+    blend: blend,
+    blendConstant: blendConstant,
   )
   r.textureIndices.add (count, textureIndex)
   r.vertexIndex += count
@@ -1250,6 +1318,8 @@ proc drawVertices*(
   materialId: MaterialId = 0,
   materialUniform: ArrayView[uint8] = default(ArrayView[uint8]),
   premultipliedAlpha = false,
+  textMode: UiTextRenderMode = UiTextRenderMode.Gray,
+  blendConstant: FColor = FColor(),
 ): bool =
   if vertices.len == 0:
     return false
@@ -1275,7 +1345,8 @@ proc drawVertices*(
     of Render2DSamplerMode.Nearest: r.nearestSampler
   r.addCommand(oldLen, vertices.len, textureIndex, texture2, customSampler,
     materialId = materialId, materialUniform = materialUniform,
-    premultipliedAlpha = premultipliedAlpha)
+    premultipliedAlpha = premultipliedAlpha, textMode = textMode,
+    blendConstant = blendConstant)
   true
 
 proc bindRenderTarget*(r: var Render2D, target: GPUTexture, msaa: GPUTexture,
@@ -1478,7 +1549,9 @@ proc flush(r: var Render2D): bool =
       uploadToGPUBuffer(copyPass, src.addr, dst.addr, true)
     endGPUCopyPass(copyPass)
 
-  var lastPremultiplied = false
+  var lastBlend = Render2DBlendMode.Standard
+  var lastBlendConstant = FColor()
+  var blendConstantSet = false
   for commandIndex in 0 ..< r.commands.len:
     let c = r.commands[commandIndex].addr
     case c.kind
@@ -1497,13 +1570,15 @@ proc flush(r: var Render2D): bool =
       r.targetWidth = if c.target != nil: c.targetWidth else: mainWidth
       r.targetHeight = if c.target != nil: c.targetHeight else: mainHeight
       r.state.loadOp = if c.target != nil: GPU_LOADOP_CLEAR else: GPU_LOADOP_LOAD
-      lastPremultiplied = false
+      lastBlend = Render2DBlendMode.Standard
+      blendConstantSet = false
 
     of cClipPush:
       prof("Render2D.pushClip")
       if r.renderPass == nil:
         r.restartRenderpass()
-        lastPremultiplied = false
+        lastBlend = Render2DBlendMode.Standard
+        blendConstantSet = false
       let pass = r.renderPass
       if pass != nil:
         var scissor = c.scissorRect
@@ -1513,6 +1588,8 @@ proc flush(r: var Render2D): bool =
       prof("Render2D.popClip")
       if r.renderPass == nil:
         r.restartRenderpass()
+        lastBlend = Render2DBlendMode.Standard
+        blendConstantSet = false
       let pass = r.renderPass
       if pass != nil:
         var scissor = c.scissorRect
@@ -1522,16 +1599,22 @@ proc flush(r: var Render2D): bool =
       prof("Render2D.flush.cVertices")
       if r.renderPass == nil:
         r.restartRenderpass()
-        lastPremultiplied = false
+        lastBlend = Render2DBlendMode.Standard
+        blendConstantSet = false
 
       let pass = r.renderPass
       if pass == nil:
         continue
 
-      if r.lastBoundMaterial != c.materialId or lastPremultiplied != c.premultipliedAlpha:
+      let lcdBlend = c.blend in {Render2DBlendMode.Lcd, Render2DBlendMode.LcdOpaque}
+      if r.lastBoundMaterial != c.materialId or lastBlend != c.blend:
         let mat = r.materials.getOrDefault(c.materialId, emptyRender2DMaterial())
         let desiredPipeline = if c.materialId == r.defaultMaterialId:
-            (if c.premultipliedAlpha: r.premultipliedPipeline else: r.pipeline)
+            case c.blend
+            of Render2DBlendMode.Standard: r.pipeline
+            of Render2DBlendMode.Premultiplied: r.premultipliedPipeline
+            of Render2DBlendMode.Lcd: r.lcdPipeline
+            of Render2DBlendMode.LcdOpaque: r.lcdOpaquePipeline
           elif mat.pipeline != nil:
             mat.pipeline
           else:
@@ -1541,8 +1624,19 @@ proc flush(r: var Render2D): bool =
         if mat.hasFragmentUniform and c.materialUniform.len > 0:
           pushGPUFragmentUniformData(r.commandBuffer, 0, c.materialUniform.toOpenArray(0, c.materialUniform.high).data, uint32(c.materialUniform.len))
         r.lastBoundMaterial = c.materialId
-        lastPremultiplied = c.premultipliedAlpha
+        lastBlend = c.blend
 
+      if lcdBlend and (not blendConstantSet or lastBlendConstant != c.blendConstant):
+        pass.setGPUBlendConstants(c.blendConstant)
+        lastBlendConstant = c.blendConstant
+        blendConstantSet = true
+
+      # LCD coverage must be sampled 1:1; linear filtering would average
+      # neighboring subpixels.
+      r.activeTextures[1] = GPUTextureSamplerBinding(
+        texture: r.fontTexture,
+        sampler: if lcdBlend: r.nearestSampler else: r.fontTextureSampler,
+      )
       r.activeTextures[2] = GPUTextureSamplerBinding(
         texture: if c.customTexture != nil: c.customTexture else: r.whiteTexture,
         sampler: if c.customTexture != nil and c.customSampler != nil: c.customSampler else: r.whiteSampler,

@@ -43,15 +43,15 @@ proc arrangeSdl3Text(text: openArray[char], fontId: UiFontId,
     font[].arrangeText(text, fontSize, fontId, maxWidth, flags)
 
 proc meshSdl3Text(arrangement: UiTextArrangement, pos, offset: Vec2,
-    color: UiColor, transform: UiAffine2):
-    tuple[data: ptr UncheckedArray[UiVertex], count: int]
+    color: UiColor, transform: UiAffine2, mode: UiTextRenderMode):
+    tuple[data: ptr UncheckedArray[UiVertex], count: int, mode: UiTextRenderMode]
     {.gcsafe, raises: [].} =
   var font: ptr FontRender
   assumeSyncBlock:
     font = activeFontRender
   let vertices = font[].buildTextMesh(arrangement, pos, offset, color,
-    transform)
-  (cast[ptr UncheckedArray[UiVertex]](vertices.data), vertices.count)
+    transform, mode)
+  (cast[ptr UncheckedArray[UiVertex]](vertices.data), vertices.count, vertices.mode)
 
 proc listSdl3Fonts(): seq[(string, UiFontId)] {.gcsafe, raises: [].} =
   var font: ptr FontRender
@@ -128,6 +128,8 @@ type
     ui*: UiBuilder
     cacheMsaa: Table[uint64, GPUTexture]
     cacheSampleCount: GPUSampleCount
+    cacheLcdEnabled: bool
+      ## LCD state the widget caches were painted with; a change clears them.
     input*: UiInputSnapshot
     running*: bool
     renderOnDemand*: bool
@@ -713,7 +715,13 @@ proc init*(app: var Sdl3App, config: Sdl3AppConfig,
       if not setGPUSwapchainParameters(app.gpu, app.window,
           GPU_SWAPCHAINCOMPOSITION_SDR, GPU_PRESENTMODE_VSYNC):
         sdlFailure("Could not enable GPU vsync")
-    if not app.fontRender.init():
+    when defined(emscripten):
+      # The browser SDL_Renderer blend modes cannot express per-channel LCD
+      # compositing, so the browser stays on grayscale text.
+      const fontRenderFlags = {FontRenderFlag.PixelSnapping, FontRenderFlag.SubpixelPhasing}
+    else:
+      const fontRenderFlags = {FontRenderFlag.PixelSnapping, FontRenderFlag.SubpixelPhasing, FontRenderFlag.LcdSubpixel}
+    if not app.fontRender.init(fontRenderFlags):
       appError(IOError, "Could not initialize Nuigi font rendering")
     when defined(emscripten):
       if config.systemFonts:
@@ -738,6 +746,8 @@ proc init*(app: var Sdl3App, config: Sdl3AppConfig,
     assumeSyncBlock:
       activeFontRender = app.fontRender.addr
     app.ui = newBuilder(arrangeSdl3Text, meshSdl3Text)
+    app.cacheLcdEnabled = FontRenderFlag.LcdSubpixel in app.fontRender.flags
+    app.ui.textLcdEnabled = app.cacheLcdEnabled
     app.ui.createCacheTextureFn = createAppCacheTexture
     app.ui.freeCacheTextureFn = freeAppCacheTexture
     app.ui.cacheTextureUserData = app.addr
@@ -893,10 +903,25 @@ proc buildSettingsWindow*(app: var Sdl3App) =
           else: 2
         if b.dropdown(["Subpixel", "Pixel snapped", "Fractional"], fontSelected,
             labelledBy = fontHintingLabelId):
+          # Preserve the LCD opt-in; hinting only selects placement modes.
+          let lcdFlags = app.fontRender.flags * {FontRenderFlag.LcdSubpixel}
           case fontSelected
-          of 0: app.fontRender.flags = {FontRenderFlag.SubpixelPhasing, FontRenderFlag.PixelSnapping}
-          of 1: app.fontRender.flags = {FontRenderFlag.PixelSnapping}
-          else: app.fontRender.flags = {}
+          of 0: app.fontRender.flags = {FontRenderFlag.SubpixelPhasing, FontRenderFlag.PixelSnapping} + lcdFlags
+          of 1: app.fontRender.flags = {FontRenderFlag.PixelSnapping} + lcdFlags
+          else: app.fontRender.flags = lcdFlags
+          app.requestRender()
+        when not defined(emscripten):
+          b.label("LCD Subpixel Text")
+          let lcdLabelId = b.lastNode.id
+          var lcdEnabled = FontRenderFlag.LcdSubpixel in app.fontRender.flags
+          if b.checkbox("", lcdEnabled, labelledBy = lcdLabelId):
+            if lcdEnabled:
+              app.fontRender.flags.incl FontRenderFlag.LcdSubpixel
+            else:
+              app.fontRender.flags.excl FontRenderFlag.LcdSubpixel
+            # Widget caches bake text compositing; repaint them all.
+            app.ui.clearWidgetCaches()
+            app.requestRender()
 
 proc buildTools(app: var Sdl3App) =
   template b: untyped = app.ui
@@ -955,8 +980,12 @@ proc drawUiVertices(app: var Sdl3App, vertices: ptr UncheckedArray[UiVertex],
     count: int, image = UiImageId(0), mode = TextureSamplerMode.Linear,
     materialId: MaterialId = 0,
     materialUniform: ArrayView[uint8] = default(ArrayView[uint8]),
-    premultipliedAlpha = false): bool =
+    premultipliedAlpha = false,
+    textMode: UiTextRenderMode = UiTextRenderMode.Gray,
+    blendConstant: FColor = FColor()): bool =
   when defined(emscripten):
+    # The browser renderer cannot express the LCD blend state; text meshes
+    # are always grayscale here (the host keeps textLcdEnabled off).
     var texture: Texture
     if image.uint64 == 1:
       texture = app.fontTexture
@@ -977,7 +1006,7 @@ proc drawUiVertices(app: var Sdl3App, vertices: ptr UncheckedArray[UiVertex],
   else:
     app.render2D.drawVertices(cast[ptr UncheckedArray[Render2DVertex]](vertices)
       .toOpenArray(0, count - 1), resolveTexture(image), sampler(mode),
-      materialId, materialUniform, premultipliedAlpha)
+      materialId, materialUniform, premultipliedAlpha, textMode, blendConstant)
 
 when defined(emscripten):
   proc syncBrowserFontAtlas(app: var Sdl3App) =
@@ -1017,12 +1046,19 @@ proc drawQuad(app: var Sdl3App, transform: UiAffine2, pos, size: Vec2,
 
 proc renderCommands(app: var Sdl3App) =
   var transforms = @[identityAffine2()]
+  # Parallel render-target stack: the base entry is the main framebuffer;
+  # each cache section records whether it asserts opaque LCD text.
+  var opaqueLcdTargets = @[false]
   for index in 0 ..< app.ui.frameOutput.commands.len:
     let command {.cursor.} = app.ui.frameOutput.commands[index]
     let transform = transforms[^1]
     case command.kind
     of CmdRenderTarget:
       assert transforms.len == 1, "render target switches require balanced transforms"
+      if command.imageId.uint64 != 0:
+        opaqueLcdTargets.add command.opaqueLcd
+      elif opaqueLcdTargets.len > 1:
+        discard opaqueLcdTargets.pop()
       when defined(emscripten):
         assert app.clips.len == 0, "render target switches require balanced clips"
         let target = cast[Texture](command.imageId.uint64 and not (3'u64 shl 62))
@@ -1043,7 +1079,8 @@ proc renderCommands(app: var Sdl3App) =
       if command.vertexData != nil and command.vertexCount > 0:
         if not app.drawUiVertices(command.vertexData, command.vertexCount,
             command.imageId, command.samplerMode, command.materialId, command.materialUniform,
-            command.premultipliedAlpha):
+            command.premultipliedAlpha, command.textRenderMode,
+            FColor(r: command.color.r, g: command.color.g, b: command.color.b, a: command.color.a)):
           sdlFailure("Could not draw UI vertices")
     of CmdRectFill:
       app.drawQuad(transform, command.pos, command.size, command.color)
@@ -1099,11 +1136,30 @@ proc renderCommands(app: var Sdl3App) =
     of CmdText:
       if command.textIndex > 0:
         let text = app.ui.textForRender(command.textIndex)
+        const textTransformEpsilon = 1e-5'f32
+        let translationOnly =
+          abs(transform.m00 - 1.0'f32) <= textTransformEpsilon and
+          abs(transform.m01) <= textTransformEpsilon and
+          abs(transform.m10) <= textTransformEpsilon and
+          abs(transform.m11 - 1.0'f32) <= textTransformEpsilon
+        let screenOffset = if translationOnly: vec2(transform.tx, transform.ty)
+          else: vec2(0.0'f32)
+        var mode = UiTextRenderMode.Gray
+        if translationOnly and FontRenderFlag.LcdSubpixel in app.fontRender.flags:
+          if opaqueLcdTargets.len > 1:
+            if opaqueLcdTargets[^1]:
+              mode = UiTextRenderMode.LcdOpaque
+          else:
+            mode = UiTextRenderMode.Lcd
         let mesh = app.fontRender.buildTextMesh(text.arrangement[], command.pos,
-          vec2(0), text.color, transform)
+          screenOffset, text.color, transform, mode)
         if mesh.count > 0:
+          let samplerMode = if mesh.mode == UiTextRenderMode.Gray: command.samplerMode
+            else: TextureSamplerMode.Nearest
           if not app.drawUiVertices(cast[ptr UncheckedArray[UiVertex]](mesh.data),
-              mesh.count, UiImageId(1), command.samplerMode):
+              mesh.count, UiImageId(1), samplerMode, textMode = mesh.mode,
+              blendConstant = FColor(r: text.color.r, g: text.color.g,
+                b: text.color.b, a: text.color.a)):
             sdlFailure("Could not draw UI text")
     of CmdCircleFill:
       var vertices = default(array[72, UiVertex])
@@ -1208,6 +1264,12 @@ proc tick*(app: var Sdl3App): bool =
     if app.cacheSampleCount != app.sampleCount:
       app.ui.clearWidgetCaches()
       app.cacheSampleCount = app.sampleCount
+    let lcdEnabled = FontRenderFlag.LcdSubpixel in app.fontRender.flags
+    app.ui.textLcdEnabled = lcdEnabled
+    if lcdEnabled != app.cacheLcdEnabled:
+      # Caches bake text compositing; a changed LCD state invalidates them.
+      app.ui.clearWidgetCaches()
+      app.cacheLcdEnabled = lcdEnabled
     discard app.ui.beginUiFrame(width.float32, height.float32, app.input)
     when defined(nuiAccessKit):
       # Name the frame root after the window so assistive technology

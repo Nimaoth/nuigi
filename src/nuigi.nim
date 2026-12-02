@@ -55,6 +55,9 @@ type
       ## Internal: request a texture for this subtree.
     UseCachedTexture
       ## Internal: render the subtree as one cached image.
+    CacheOpaqueLcd
+      ## Internal: the cached subtree asserts an opaque background behind all
+      ## text, allowing LCD subpixel text inside the cache texture.
     AlignCenter
       ## Center children along the cross axis of a vertical/horizontal layout.
     FillX
@@ -721,6 +724,14 @@ type
       ## Texture handle for `CmdImage` or font atlas for `CmdText`.
     premultipliedAlpha*: bool
       ## Cached images contain premultiplied color and require ONE/SRC_ALPHA blending.
+    textRenderMode*: UiTextRenderMode
+      ## Compositing mode for text meshes (`CmdText`, or `CmdRawVertices`
+      ## produced by `UiBuildTextMeshFn`). When not `Gray`, `color` carries the
+      ## straight text color to use as the per-draw LCD blend constant and the
+      ## renderer must sample the atlas with nearest filtering.
+    opaqueLcd*: bool
+      ## `CmdRenderTarget`: the bound cache asserts an opaque background behind
+      ## all text, so LCD text inside it composites with alpha preservation.
     vertexData*: ptr UncheckedArray[UiVertex]
       ## Vertex pointer for `CmdRawVertices`.
     vertexCount*: int32
@@ -925,8 +936,11 @@ type
   UiMeasureTextFn* = proc(text: openArray[char], fontId: UiFontId, fontSize: float32, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement {.raises: [].}
     ## Callback that shapes/wraps `text` into a cached `UiTextArrangement` (no atlas UVs).
   UiBuildTextMeshFn* = proc(arrangement: UiTextArrangement, pos: Vec2,
-    screenOffset: Vec2, color: UiColor, transform: UiAffine2): tuple[data: ptr UncheckedArray[UiVertex], count: int] {.raises: [].}
+    screenOffset: Vec2, color: UiColor, transform: UiAffine2,
+    mode: UiTextRenderMode): tuple[data: ptr UncheckedArray[UiVertex], count: int, mode: UiTextRenderMode] {.raises: [].}
     ## Callback that rasterizes `arrangement` into renderer-owned `UiVertex` data (runs during render-command build).
+    ## `mode` requests the compositing mode; the returned `mode` is the effective
+    ## one after renderer-side fallbacks (transform, color glyphs, LCD disabled).
   UiOpenUrlFn* = proc(url: string): bool {.nimcall, raises: [].}
     ## Optional callback that asks the host application to open a URL.
   UiReadClipboardFn* = proc(): string {.nimcall, raises: [].}
@@ -964,6 +978,9 @@ type
     image: UiImageId
     size, viewport: Vec2
     ready: bool
+    bakedLcdOpaque: bool
+      ## Whether the cache was painted with LCD text in opaque-cache mode;
+      ## a changed LCD state forces a repaint.
     release: UiFreeCacheTextureFn
     context: pointer
 
@@ -975,6 +992,14 @@ type
       ## Rendering environment used to select backend-appropriate UI behavior.
     cachingEnabled*: bool = true
       ## Enable subtree texture caching. Disabling releases caches when rendering the frame.
+    textLcdEnabled*: bool
+      ## Allow LCD subpixel compositing for direct text draws and opt-in opaque
+      ## caches. Hosts enable it when their renderer supports the LCD blend
+      ## state; changing it invalidates affected widget caches automatically.
+    cacheCaptureDepth: int
+      ## Nonzero while render commands are captured into a widget cache.
+    cacheCaptureOpaqueLcd: bool
+      ## Whether the cache currently being captured asserts opaque LCD text.
     createCacheTextureFn*: UiCreateCacheTextureFn
     freeCacheTextureFn*: UiFreeCacheTextureFn
     cacheTextureUserData*: pointer
@@ -4506,9 +4531,12 @@ proc clearWidgetCaches*(b: var UiBuilder) =
     cache.release(cache.context, cache.image)
   b.widgetCaches.clear()
 
-proc reuseCachedNode*(b: var UiBuilder, dirty = false): bool =
+proc reuseCachedNode*(b: var UiBuilder, dirty = false, opaqueLcd = false): bool =
   ## Request caching of the current node. A hit copies its previous subtree.
   ## Call before children; mark dirty for content/style/layout changes.
+  ## `opaqueLcd` asserts that an opaque fill covers the whole subtree behind
+  ## all text (and the cache is drawn 1:1, unrotated), allowing LCD subpixel
+  ## text inside the cache texture. Changing the assertion repaints the cache.
   let createTexture = b.createCacheTextureFn
   let freeTexture = b.freeCacheTextureFn
   if not b.cachingEnabled or createTexture == nil or freeTexture == nil or
@@ -4518,6 +4546,10 @@ proc reuseCachedNode*(b: var UiBuilder, dirty = false): bool =
   assert root > 0 and b.frame.nodes[root].lastChild < 0,
     "reuseCachedNode must be called inside an empty widget root"
   b.frame.nodes[root].flags.incl CacheSubtree
+  if opaqueLcd:
+    b.frame.nodes[root].flags.incl CacheOpaqueLcd
+  else:
+    b.frame.nodes[root].flags.excl CacheOpaqueLcd
   let id = b.frame.nodes[root].id.uint64
   if dirty or not b.widgetCaches.hasKey(id):
     if b.widgetCaches.hasKey(id):
@@ -4525,6 +4557,17 @@ proc reuseCachedNode*(b: var UiBuilder, dirty = false): bool =
     return false
   let cache = b.widgetCaches.getOrQuit(id)
   let previous = b.previousNodeIndex(b.frame.nodes[root].id)
+  if previous >= 0 and
+      (CacheOpaqueLcd in b.previousFrame.nodes[previous].flags) != opaqueLcd:
+    b.widgetCaches.getOrQuit(id).ready = false
+    return false
+  # Nimony xelim bug: keep the and/or out of the comparison operand.
+  var wantsLcdOpaque = false
+  if b.textLcdEnabled and opaqueLcd:
+    wantsLcdOpaque = true
+  if cache.bakedLcdOpaque != wantsLcdOpaque:
+    b.widgetCaches.getOrQuit(id).ready = false
+    return false
   if not cache.ready or previous < 0 or cache.viewport != b.frameCtx.viewportSize:
     return false
   let freshRoot = b.frame.nodes[root]
@@ -4907,8 +4950,18 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
         abs(transform.m10) <= textTransformEpsilon and
         abs(transform.m11 - 1.0'f32) <= textTransformEpsilon
       let screenOffset = if snapTransformedText: vec2(transform.tx, transform.ty) else: vec2(0.0'f32)
-      let (vertexData, vertexCount) = b.buildTextMesh(
-        arrangement[], contentOrigin, screenOffset, nodeText.textColor, transform)
+      # LCD composites per channel against the current destination, so it is
+      # only valid for direct draws (or caches asserted opaque behind text)
+      # with translation-only placement; everything else falls back to gray.
+      var requestedMode = UiTextRenderMode.Gray
+      if b.textLcdEnabled and snapTransformedText:
+        if b.cacheCaptureDepth > 0:
+          if b.cacheCaptureOpaqueLcd:
+            requestedMode = UiTextRenderMode.LcdOpaque
+        else:
+          requestedMode = UiTextRenderMode.Lcd
+      let (vertexData, vertexCount, meshMode) = b.buildTextMesh(
+        arrangement[], contentOrigin, screenOffset, nodeText.textColor, transform, requestedMode)
       if vertexData != nil and vertexCount > 0:
         b.pushRenderCommand(layerIndex, UiRenderCommand(
           kind: CmdRawVertices,
@@ -4916,7 +4969,10 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
           vertexData: vertexData,
           vertexCount: vertexCount.int32,
           imageId: 1.UiImageId,
-          samplerMode: TextureSamplerMode.Linear,
+          samplerMode: if meshMode == UiTextRenderMode.Gray: TextureSamplerMode.Linear
+            else: TextureSamplerMode.Nearest,
+          textRenderMode: meshMode,
+          color: if meshMode == UiTextRenderMode.Gray: UiColor() else: nodeText.textColor,
         ), clipStack)
     if UiTextFlag.Underline in nodeText.textFlags and arrangement.size.x > 0.0'f32:
       let thickness = max(1.0'f32, round(if nodeText.underlineThickness > 0.0'f32:
@@ -5182,6 +5238,9 @@ proc prepareWidgetCaches(b: var UiBuilder, meshCommands: bool): seq[UiRenderComm
     if cache.image.uint64 != 0 and cache.size != pixels:
       cache.release(cache.context, cache.image)
       cache = UiWidgetCache()
+    let lcdOpaque = b.textLcdEnabled and CacheOpaqueLcd in node.flags
+    if cache.bakedLcdOpaque != lcdOpaque:
+      cache.ready = false
     if UseCachedTexture in node.flags and cache.ready and cache.size == pixels:
       continue
     if cache.image.uint64 == 0:
@@ -5192,19 +5251,26 @@ proc prepareWidgetCaches(b: var UiBuilder, meshCommands: bool): seq[UiRenderComm
     cache.size = pixels
     cache.viewport = b.frameCtx.viewportSize
     cache.ready = true
+    cache.bakedLcdOpaque = lcdOpaque
     b.widgetCaches[id] = cache
     b.frame.nodes[idx].flags.excl UseCachedTexture
     # Capture in local coordinates without the root transform or ancestor clips.
     let transformIndex = b.frame.nodes[idx].transformIndex
     b.frame.nodes[idx].transformIndex = 0
     var clips: seq[UiClipRect] = @[]
+    let prevCaptureDepth = b.cacheCaptureDepth
+    let prevCaptureOpaqueLcd = b.cacheCaptureOpaqueLcd
+    inc b.cacheCaptureDepth
+    b.cacheCaptureOpaqueLcd = CacheOpaqueLcd in node.flags
     if meshCommands:
       b.buildMeshRenderCommands(idx, -node.pos.x, -node.pos.y, node.layerIndex, clips)
     else:
       b.buildRenderCommands(idx, -node.pos.x, -node.pos.y, node.layerIndex, clips)
+    b.cacheCaptureDepth = prevCaptureDepth
+    b.cacheCaptureOpaqueLcd = prevCaptureOpaqueLcd
     b.frame.nodes[idx].transformIndex = transformIndex
     result.add UiRenderCommand(kind: CmdRenderTarget, imageId: cache.image,
-      size: pixels, nodeIndex: idx.int32)
+      size: pixels, nodeIndex: idx.int32, opaqueLcd: CacheOpaqueLcd in node.flags)
     for layer in b.frameOutput.commandLayers:
       result.add layer
     result.add UiRenderCommand(kind: CmdRenderTarget)
