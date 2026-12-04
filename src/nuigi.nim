@@ -6747,12 +6747,16 @@ proc focusHighlight*(b: var UiBuilder, width = 2.0'f32): var UiBuilder {.discard
   b
 
 proc deferredFocusHighlightProc(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcall, gcsafe, raises: [].} =
-  if b.focusedNode == userData.UiNodeId:
+  if b.focusedNode == cast[ptr UiNodeId](userData)[]:
     discard b.applyFocusHighlight()
 
 proc focusHighlightDelayed*(b: var UiBuilder, node: UiNodeId, width = 2.0'f32): var UiBuilder {.discardable.} =
-  ## Draw a backend-appropriate accent when the current node is keyboard-focused.
-  b.deferBuild(deferredFocusHighlightProc, node.int)
+  ## Draw an accent if `node` is focused when deferred builds are flushed.
+  if b.stack.len == 0:
+    return b
+  var nodeId = b.frame.arena[].allocArray(1, UiNodeId)
+  nodeId[0] = node
+  b.deferBuild(deferredFocusHighlightProc, cast[int](nodeId.data))
 
 proc borderWidthAnim*(b: var UiBuilder, value: float32): var UiBuilder {.discardable.} =
   ## Animated version of borderWidth. Smoothly transitions the border width.
