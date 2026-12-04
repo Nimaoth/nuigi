@@ -788,6 +788,10 @@ type
       ## Node released by the left button over the node it was pressed on.
     clickedIndex*: int
       ## Frame index of `clickedId`.
+    pressedClickCount: uint8
+      ## Click count from the left press, preserved while the button is held.
+    clickedClickCount: uint8
+      ## Click count from the press associated with `clickedId`.
     rightClickedId*: UiNodeId
       ## Node released by the right button over the node it was pressed on.
     rightClickedIndex*: int
@@ -2627,6 +2631,8 @@ proc clearFrameOutput(output: var UiFrameOutput) =
   output.rightPressedIndex = -1
   output.clickedId = noneNodeId()
   output.clickedIndex = -1
+  output.pressedClickCount = 0
+  output.clickedClickCount = 0
   output.rightClickedId = noneNodeId()
   output.rightClickedIndex = -1
   output.commandLayers.setLen(0)
@@ -3769,9 +3775,11 @@ proc computeFrameInteraction(b: var UiBuilder, input: UiInputSnapshot) =
     b.frameOutput.heldIndex = hoverIndex
     b.frameOutput.pressedId = hover
     b.frameOutput.pressedIndex = hoverIndex
+    b.frameOutput.pressedClickCount = input.mouseClickCount
   elif MouseLeft in input.mouseDown:
     b.frameOutput.heldId = b.previousOutput.heldId
     b.frameOutput.heldIndex = b.currentNodeIndex(b.previousOutput.heldId)
+    b.frameOutput.pressedClickCount = b.previousOutput.pressedClickCount
 
   if MouseRight in input.mousePressed:
     b.frameOutput.rightPressedId = hover
@@ -3802,9 +3810,15 @@ proc computeFrameInteraction(b: var UiBuilder, input: UiInputSnapshot) =
       hover == leftReleaseTarget:
     b.frameOutput.clickedId = hover
     b.frameOutput.clickedIndex = hoverIndex
+    b.frameOutput.clickedClickCount =
+      if MouseLeft in input.mousePressed:
+        input.mouseClickCount
+      else:
+        b.previousOutput.pressedClickCount
   else:
     b.frameOutput.clickedId = noneNodeId()
     b.frameOutput.clickedIndex = -1
+    b.frameOutput.clickedClickCount = 0
 
   let rightReleaseTarget =
     if MouseRight in input.mousePressed: b.frameOutput.rightPressedId
@@ -7924,6 +7938,27 @@ proc wasClicked*(b: UiBuilder, includeChildren: bool = false): bool =
 proc wasClicked*(b: UiBuilder, idx: int, includeChildren: bool = false): bool =
   ## Check if the node at idx was clicked.
   return b.wasClicked(b.frame.nodes[idx].addr, includeChildren, idx)
+
+proc wasDoubleClicked*(b: UiBuilder, nodeId: UiNodeId,
+    includeChildren: bool = false, indexHint: int = -1): bool =
+  ## Check if the given node received the second left click in a multi-click sequence.
+  if b.previousOutput.clickedClickCount != 2:
+    return false
+  return b.wasClicked(nodeId, includeChildren, indexHint)
+
+proc wasDoubleClicked*(b: UiBuilder, n: ptr UiNode,
+    includeChildren: bool = false, indexHint: int = -1): bool =
+  ## Check if the given node received the second left click in a multi-click sequence.
+  return b.wasDoubleClicked(n.id, includeChildren, indexHint)
+
+proc wasDoubleClicked*(b: UiBuilder, includeChildren: bool = false): bool =
+  ## Check if the current node received the second left click in a multi-click sequence.
+  return b.wasDoubleClicked(b.currentNode, includeChildren, b.currentNodeIndex)
+
+proc wasDoubleClicked*(b: UiBuilder, idx: int,
+    includeChildren: bool = false): bool =
+  ## Check if the node at idx received the second left click in a multi-click sequence.
+  return b.wasDoubleClicked(b.frame.nodes[idx].addr, includeChildren, idx)
 
 proc wasDragged*(b: UiBuilder, nodeId: UiNodeId, includeChildren: bool = false, indexHint: int = -1): bool =
   ## Check if the given node was dragged (held and moved).

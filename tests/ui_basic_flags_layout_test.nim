@@ -1569,6 +1569,8 @@ proc testPressAndReleaseWithinOneFrame() =
       if button == MouseLeft:
         require(b.wasPressed(targets.second), "same-frame left click must report its press")
         require(b.wasClicked(targets.second), "same-frame left click must report its click")
+        require(b.wasDoubleClicked(targets.second) == (click == 2),
+          "same-frame left click must report only the second click as a double-click")
         require(b.previousOutput.clickedIndex >= 0, "same-frame click must report its node index")
         require(not b.wasHeld(targets.second), "released same-frame click must not remain held")
         require(b.previousOutput.heldIndex == -1, "released same-frame click must clear its held index")
@@ -1613,6 +1615,23 @@ proc testSeparateFrameMouseClickTargets() =
           b.wasRightClicked(targets.first)
       require(clicked == releaseOverTarget,
         "separate-frame clicks must still require release over the original press target")
+
+proc testDoubleClickAcrossSeparateFrames() =
+  for (clickCount, expectDoubleClick) in [
+      (1'u8, false), (2'u8, true), (3'u8, false)]:
+    var b = newBuilder(fixedMeasureText)
+    let targets = b.mouseClickFrame(UiInputSnapshot())
+    discard b.mouseClickFrame(UiInputSnapshot(mouse: vec2(10.0'f32, 10.0'f32),
+      mousePressed: {MouseLeft}, mouseDown: {MouseLeft},
+      mouseClickCount: clickCount))
+    discard b.mouseClickFrame(UiInputSnapshot(mouse: vec2(10.0'f32, 10.0'f32),
+      mouseDown: {MouseLeft}))
+    discard b.mouseClickFrame(UiInputSnapshot(mouse: vec2(10.0'f32, 10.0'f32),
+      mouseReleased: {MouseLeft}))
+    require(b.wasDoubleClicked(targets.first) == expectDoubleClick,
+      "double-click detection must retain the press count until release")
+    require(not b.wasDoubleClicked(targets.second),
+      "double-click detection must remain scoped to the clicked node")
 
 proc testSameFrameClickPreservesFinalDownState() =
   var b = newBuilder(fixedMeasureText)
@@ -2951,6 +2970,7 @@ proc runTests() =
   testPressAndReleaseWithinOneFrame()
   testSameFrameClickUsesCurrentPressTarget()
   testSeparateFrameMouseClickTargets()
+  testDoubleClickAcrossSeparateFrames()
   testSameFrameClickPreservesFinalDownState()
   testSameFrameClickOutsideUi()
   testMouseDragReleaseStillReported()
