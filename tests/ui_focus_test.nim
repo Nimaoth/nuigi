@@ -38,6 +38,30 @@ proc hasTerminalFocusHighlight(b: UiBuilder): bool =
       return true
   false
 
+proc testDeferredFocusHighlightPreservesNodeId() =
+  var b = newBuilder(fixedMeasureText)
+  let first = toNodeId(0x8000000100000001'u64)
+  let second = toNodeId(0x8000000200000001'u64)
+  var firstIndex, secondIndex: int
+
+  discard b.beginUiFrame(200.0, 120.0)
+  b.node("first-deferred-focus"):
+    firstIndex = b.currentNodeIndex
+    discard b.focusHighlightDelayed(first)
+  b.node("second-deferred-focus"):
+    secondIndex = b.currentNodeIndex
+    discard b.focusHighlightDelayed(second)
+  b.focusedNode = second
+  b.flushDeferredNodes()
+
+  let accent = b.themeStyle(UiStyleIndexAccent)[].borderColor
+  require(b.nodeStyle(secondIndex).borderWidth >= 2.0'f32 and
+    b.nodeStyle(secondIndex).borderColor == accent,
+    "deferred focus should highlight the full 64-bit focused ID")
+  require(b.nodeStyle(firstIndex).borderWidth == 0.0'f32,
+    "IDs with matching low 32 bits must not share a focus highlight")
+  b.endUiFrame(buildRenderCommands = false)
+
 proc hasFrameText(b: UiBuilder, expected: string): bool =
   for text in b.frame.texts:
     if text.text.value == expected:
@@ -791,6 +815,7 @@ proc testTerminalCheckboxAppearance() =
     "focused terminal checkbox should use an accent background")
 
 proc runTests() =
+  testDeferredFocusHighlightPreservesNodeId()
   testKeyboardFocusTraversal()
   testExplicitTabOrder()
   testExplicitDirectionalNavigation()
