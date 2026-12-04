@@ -108,6 +108,8 @@ type
       ## Node should be promoted to a persistent virtual node if it is absent in a future frame.
     AnimateDelayed
       ## Node's animation should be delayed until after the current frame's layout and rendering.
+    SnapCustomVertices
+      ## Snap the origin of local custom meshes to pixels under translation-only transforms.
 
   UiTraceMode* = enum
     ## Controls which nodes have their events recorded in `UiBuilder.eventTraces`.
@@ -1558,7 +1560,8 @@ proc postProcessChildren*(b: var UiBuilder, idx: int): var UiBuilder {.discardab
 proc clampNodeSize*(b: var UiBuilder, n: ptr UiNode) {.inline.}
 proc updateParentAfterChildEnd(b: var UiBuilder, child: ptr UiNode)
 proc removeStaleAnimations(b: var UiBuilder)
-proc buildRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedLayoutIndex: int32, clipStack: var seq[UiClipRect])
+proc buildRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedLayoutIndex: int32,
+  clipStack: var seq[UiClipRect], parentTransform: UiAffine2)
 proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedLayoutIndex: int32, clipStack: var seq[UiClipRect])
 proc absoluteNodePos*(b: UiBuilder, idx: int): Vec2
 proc contentSize*(b: var UiBuilder, n: ptr UiNode): Vec2 {.raises: [].}
@@ -4808,7 +4811,7 @@ proc endUiFrame*(b: var UiBuilder, buildRenderCommands: bool = true, collectGarb
     if buildMeshRenderCommands:
       b.buildMeshRenderCommands(0, 0, 0, 0'i32, clipStack)
     else:
-      b.buildRenderCommands(0, 0, 0, 0'i32, clipStack)
+      b.buildRenderCommands(0, 0, 0, 0'i32, clipStack, identityAffine2())
 
     prof("concatRenderCommands")
     var len = 0
@@ -4874,7 +4877,7 @@ proc pushRenderCommand*(b: var UiBuilder, layerIndex: int32, command: sink UiRen
   b.frameOutput.commandLayers[layer].add(command)
 
 proc resolveCustomRenderCommand(b: var UiBuilder, cmd: UiRenderCommand,
-    idx: int, contentOrigin: Vec2, transform: UiAffine2): UiRenderCommand =
+    idx: int, contentOrigin: Vec2, transform, snapTransform: UiAffine2): UiRenderCommand =
   result = cmd
   if result.nodeIndex < 0:
     result.nodeIndex = idx.int32
@@ -4882,11 +4885,18 @@ proc resolveCustomRenderCommand(b: var UiBuilder, cmd: UiRenderCommand,
   result.pos2 += contentOrigin
   if cmd.kind == CmdRawVertices and cmd.vertexCoordinatesLocal and
       cmd.vertexData != nil and cmd.vertexCount > 0:
+    var snapOffset = vec2(0.0'f32)
+    if SnapCustomVertices in b.frame.nodes[idx].flags and
+        abs(snapTransform.m00 - 1.0'f32) <= 1e-5'f32 and
+        abs(snapTransform.m11 - 1.0'f32) <= 1e-5'f32 and
+        abs(snapTransform.m01) <= 1e-5'f32 and abs(snapTransform.m10) <= 1e-5'f32:
+      let origin = snapTransform * (cmd.vertexData[0].pos + contentOrigin)
+      snapOffset = vec2(round(origin.x), round(origin.y)) - origin
     var vertices = b.frame.arena[].allocArray(int(cmd.vertexCount), UiVertex)
     for i in 0 ..< vertices.len:
       vertices[i] = cmd.vertexData[i]
       let position = transform * (vertices[i].pos + contentOrigin)
-      vertices[i].pos = position
+      vertices[i].pos = position + snapOffset
     result.vertexData = vertices.data
     result.vertexCoordinatesLocal = false
 
@@ -5044,7 +5054,7 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
         ), clipStack)
 
   for cmd in b.nodeCustomCommands(n)[]:
-    let outCmd = b.resolveCustomRenderCommand(cmd, idx, contentOrigin, transform)
+    let outCmd = b.resolveCustomRenderCommand(cmd, idx, contentOrigin, transform, transform)
     b.pushMeshRenderCommand(layerIndex, outCmd, clipStack)
 
   for childIdx in b.children(idx):
@@ -5106,7 +5116,8 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
   b.buildMeshRenderCommands(idx, ox, oy, inheritedLayoutIndex, clipStack, transformStack)
   clipStack.setLen(initialClipDepth)
 
-proc buildRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedLayoutIndex: int32, clipStack: var seq[UiClipRect]) =
+proc buildRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedLayoutIndex: int32,
+    clipStack: var seq[UiClipRect], parentTransform: UiAffine2) =
   prof("buildRenderCommands")
   let n = b.frame.nodes[idx].addr
   let layerIndex = if n.layerIndex >= 0: n.layerIndex else: inheritedLayoutIndex
@@ -5118,10 +5129,13 @@ proc buildRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedL
     max(0.0'f32, absSize.x - nodeStyle.paddingX * 2),
     max(0.0'f32, absSize.y - nodeStyle.paddingY * 2),
   )
+  let nodeTransform = b.nodeTransform(n)
+  let renderTransform = applyNodeRenderTransform(parentTransform,
+    absPos + vec2(n.size.x * nodeTransform.pivot.x, n.size.y * nodeTransform.pivot.y),
+    nodeTransform.offset, nodeTransform.rotation, nodeTransform.scale)
 
   let pushTransform = n.transformIndex > 0 or UseCachedTexture notin n.flags
   if pushTransform:
-    let nodeTransform = b.nodeTransform(n)
     b.pushRenderCommand(layerIndex, UiRenderCommand(
       kind: CmdTransformPush,
       nodeIndex: idx.int32,
@@ -5191,12 +5205,12 @@ proc buildRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedL
         size: vec2(arrangement.size.x, thickness),
       ), clipStack)
   for cmd in b.nodeCustomCommands(n)[]:
-    let outCmd = b.resolveCustomRenderCommand(cmd, idx, contentOrigin, identityAffine2())
+    let outCmd = b.resolveCustomRenderCommand(cmd, idx, contentOrigin, identityAffine2(), renderTransform)
     b.pushRenderCommand(layerIndex, outCmd, clipStack)
 
   for childIdx in b.children(idx):
     if b.frame.nodes[childIdx].renderParent < 0:
-      b.buildRenderCommands(childIdx, contentOrigin.x, contentOrigin.y, layerIndex, clipStack)
+      b.buildRenderCommands(childIdx, contentOrigin.x, contentOrigin.y, layerIndex, clipStack, renderTransform)
 
   # Process renderChildLast chain first - these nodes render under this node.
   let renderChildLast = n.renderChildLast
@@ -5206,7 +5220,8 @@ proc buildRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedL
     while rcIdx >= 0 and rcIdx < b.frame.nodes.len:
       let rcNode = b.frame.nodes[rcIdx].addr
       let rcAbsPos = b.absoluteNodePos(rcIdx)
-      b.buildRenderCommands(rcIdx, rcAbsPos.x - rcNode.pos.x, rcAbsPos.y - rcNode.pos.y, layerIndex, clipStack)
+      b.buildRenderCommands(rcIdx, rcAbsPos.x - rcNode.pos.x, rcAbsPos.y - rcNode.pos.y,
+        layerIndex, clipStack, renderTransform)
       rcIdx = rcNode.renderSibling
       if rcIdx == renderChildLast:
         break
@@ -5318,7 +5333,7 @@ proc prepareWidgetCaches(b: var UiBuilder, meshCommands: bool): seq[UiRenderComm
     if meshCommands:
       b.buildMeshRenderCommands(idx, -node.pos.x, -node.pos.y, node.layerIndex, clips)
     else:
-      b.buildRenderCommands(idx, -node.pos.x, -node.pos.y, node.layerIndex, clips)
+      b.buildRenderCommands(idx, -node.pos.x, -node.pos.y, node.layerIndex, clips, identityAffine2())
     b.cacheCaptureDepth = prevCaptureDepth
     b.cacheCaptureOpaqueLcd = prevCaptureOpaqueLcd
     b.frame.nodes[idx].transformIndex = transformIndex
@@ -7482,10 +7497,11 @@ proc size*(b: var UiBuilder, w, h: float32): var UiBuilder {.discardable.} =
   b
 
 proc svg*(b: var UiBuilder, source: string, width, height: float32,
-    tint: UiColor = rgba(1, 1, 1, 1)): bool =
+    tint: UiColor = rgba(1, 1, 1, 1), pixelSnap = false): bool =
   ## Size the current node and draw SVG source through the optional provider.
   ## Returns false without modifying the node when unsupported or on a reported error.
   ## Replaces custom commands; call on a dedicated node. White artwork can be tinted.
+  ## `pixelSnap` aligns the rendered origin after layout and translation, without resizing.
   if b.rasterizeSvgFn == nil or b.backendType == UiBackendType.Terminal:
     return false
   if not (width > 0 and height > 0 and width < high(int32).float32 and
@@ -7497,6 +7513,10 @@ proc svg*(b: var UiBuilder, source: string, width, height: float32,
     echo "Failed to render SVG: ", (if image.error.len > 0: image.error else: "provider returned no texture")
     return false
   discard b.size(width, height)
+  if pixelSnap:
+    b.currentNode.flags.incl SnapCustomVertices
+  else:
+    b.currentNode.flags.excl SnapCustomVertices
   let points = [vec2(0, 0), vec2(width, 0), vec2(width, height), vec2(0, height)]
   let uvs = [image.uv0, vec2(image.uv1.x, image.uv0.y), image.uv1,
     vec2(image.uv0.x, image.uv1.y)]
