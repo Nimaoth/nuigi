@@ -974,6 +974,16 @@ type
   UiCreateCacheTextureFn* = proc(userData: pointer, width, height: int): UiImageId {.nimcall, raises: [].}
   UiFreeCacheTextureFn* = proc(userData: pointer, image: UiImageId) {.nimcall, raises: [].}
 
+  UiSvgImage* = object
+    ## Premultiplied RGBA texture region. The host keeps it alive until builder teardown.
+    imageId*: UiImageId
+    uv0*, uv1*: Vec2
+    error*: string
+
+  UiRasterizeSvgFn* = proc(userData: pointer, source: string,
+    width, height: int): UiSvgImage {.nimcall, gcsafe, raises: [].}
+    ## Optional SVG provider; caches rasterizations at the requested pixel size.
+
   UiWidgetCache = object
     image: UiImageId
     size, viewport: Vec2
@@ -1077,6 +1087,9 @@ type
       ## Toggle the live theme editor.
     fontAtlasImageId*: UiImageId
       ## Image ID of the font atlas texture.
+    rasterizeSvgFn*: UiRasterizeSvgFn
+    svgUserData*: pointer
+      ## Host-owned SVG provider. Clear widget caches before replacing or destroying it.
 
     nodeStorage: Table[uint64, UiNodeStorage]
       ## Node-ID -> storage map; GC'd by `collectGarbage` at `endUiFrame`.
@@ -7453,6 +7466,38 @@ proc size*(b: var UiBuilder, w, h: float32): var UiBuilder {.discardable.} =
   b.currentNode.flags.incl SizeYKnown
   b.clampNodeSize(b.currentNode)
   b
+
+proc svg*(b: var UiBuilder, source: string, width, height: float32,
+    tint: UiColor = rgba(1, 1, 1, 1)): bool =
+  ## Size the current node and draw SVG source through the optional provider.
+  ## Returns false without modifying the node when unsupported or on a reported error.
+  ## Replaces custom commands; call on a dedicated node. White artwork can be tinted.
+  if b.rasterizeSvgFn == nil or b.backendType == UiBackendType.Terminal:
+    return false
+  if not (width > 0 and height > 0 and width < high(int32).float32 and
+      height < high(int32).float32):
+    echo "Failed to render SVG: dimensions must be finite and positive"
+    return false
+  let image = b.rasterizeSvgFn(b.svgUserData, source, int(ceil(width)), int(ceil(height)))
+  if image.error.len > 0 or image.imageId.uint64 == 0:
+    echo "Failed to render SVG: ", (if image.error.len > 0: image.error else: "provider returned no texture")
+    return false
+  discard b.size(width, height)
+  let points = [vec2(0, 0), vec2(width, 0), vec2(width, height), vec2(0, height)]
+  let uvs = [image.uv0, vec2(image.uv1.x, image.uv0.y), image.uv1,
+    vec2(image.uv0.x, image.uv1.y)]
+  const corners = [0, 1, 2, 0, 2, 3]
+  var vertices = b.frame.arena[].allocArray(6, UiVertex)
+  let color = rgba(tint.r * tint.a, tint.g * tint.a, tint.b * tint.a, tint.a)
+  for i, corner in corners:
+    vertices[i] = UiVertex(pos: points[corner], uv: uvs[corner], color: color)
+  var commands = b.frame.arena[].allocArray(1, UiRenderCommand)
+  commands[0] = UiRenderCommand(kind: CmdRawVertices, nodeIndex: -1,
+    imageId: image.imageId, vertexData: vertices.data, vertexCount: 6,
+    vertexCoordinatesLocal: true, premultipliedAlpha: true,
+    samplerMode: TextureSamplerMode.Linear)
+  discard b.customRenderCommands(commands)
+  true
 
 proc sizeAnim*(b: var UiBuilder, w, h: float32): var UiBuilder {.discardable.} =
   ## Animated version of size. Smoothly transitions the node's size.
