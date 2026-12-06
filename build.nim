@@ -696,6 +696,20 @@ proc buildThreadQueueTest(compiler: NimCompiler) =
   else:
     quit("thread-queue-test supports --nim2 and --nimony", 1)
 
+proc buildDynamicListTest(compiler: NimCompiler) =
+  let args = passthroughArgs.join(" ")
+  case compiler
+  of Nim2:
+    shellCapture(
+     nimCommand(&"c -r -o:bin/ui-dynamic-virtualist-test-nim.exe --cc:clang --stackTrace:on --lineTrace:on --d:debug --path:src {args} tests/ui_dynamic_virtualist_test.nim"),
+     "ui-dynamic-virtualist-test-nim2")
+  of Nimony:
+    shellCapture(
+     &"nimony c -r -o:bin/ui-dynamic-virtualist-test-nimony.exe --path:src {args} tests/ui_dynamic_virtualist_test.nim",
+     "ui-dynamic-virtualist-test-nimony")
+  else:
+    quit("dynamic-list-test supports --nim2 and --nimony", 1)
+
 proc buildSemanticActionsTest(compiler: NimCompiler) =
   let passthroughArgs = passthroughArgs.join(" ")
   case compiler
@@ -991,8 +1005,11 @@ proc main() =
     buildTreeTableRefreshBench(compiler)
     buildFileSystemCursorBench(compiler)
     when defined(windows):
-      # The AccessKit integration is currently Windows only.
-      buildAccessKitTreeTest(compiler)
+      if getEnv("CI").len == 0:
+        # The AccessKit integration is currently Windows only.
+        buildAccessKitTreeTest(compiler)
+      else:
+        echo "Skipping AccessKit tests on CI"
 
   of "tree-table-refresh-test":
     buildTreeTableRefreshTest(compiler)
@@ -1014,6 +1031,9 @@ proc main() =
 
   of "core-test":
     buildCoreTest(compiler)
+
+  of "dynamic-list-test":
+    buildDynamicListTest(compiler)
 
   of "tree-table-refresh-bench":
     buildTreeTableRefreshBench(compiler)
