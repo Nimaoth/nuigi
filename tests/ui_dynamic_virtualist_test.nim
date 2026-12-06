@@ -1,5 +1,6 @@
 import nuigi, nuigi/widgets, nuigi/widgets/[dynamic_virtuallist, list_table],
   nuigi/core/vecmath
+import nuigi/widgets/anchored_virtuallist
 
 {.passL: "-Lbuild".}
 
@@ -782,6 +783,37 @@ proc testHorizontalRangeVisibilityRequests() =
   require(terminalStorage.maxItemWidth == 611 and terminalStorage.scrollOffsetX == 412,
     "terminal range visibility must round outward to keep the entire range visible")
 
+proc buildAnchorClampItem(b: var UiBuilder, itemIndex, userData: int) =
+  let context = cast[ptr TestListContext](userData)
+  context.builtIndices.add(itemIndex)
+  discard b.height(if itemIndex == context.changedItemIndex:
+    context.changedItemHeight else: 20.0'f32)
+
+proc testAnchorClampsAfterMeasuringExposedRows() =
+  for customLayout in [false, true]:
+    for tallTail in [false, true]:
+      var b = newBuilder(fixedMeasureText)
+      var context = TestListContext(changedItemIndex: (if tallTail: 9 else: -1),
+        changedItemHeight: 100, postLayoutChangedItemIndex: -1)
+      var storage: UiDynamicVirtualListStorage = nil
+      for frame in 0..<2:
+        context.builtIndices.setLen(0)
+        discard b.beginUiFrame(200, 100)
+        if customLayout:
+          storage = b.dynamicVirtualList(10, 20, buildAnchorClampItem,
+            cast[int](context.addr), postLayoutVariableHeightItems, cast[int](context.addr))
+        else:
+          storage = b.dynamicVirtualList(10, 20, buildAnchorClampItem, cast[int](context.addr))
+        if frame == 1:
+          storage.shiftScrollOffset(110 - storage.scrollOffsetY)
+          storage.preserveItemAnchorAfterMeasurement(7)
+        b.endUiFrame(buildRenderCommands = false)
+      require(storage.scrollOffsetY == (if tallTail: 110.0'f32 else: 100.0'f32),
+        "anchor clamping must use the range after exposed rows are measured")
+      if tallTail:
+        require(storage.itemHeight(9) == 100 and storage.itemTop(7) - storage.scrollOffsetY == 30,
+          "new tail measurements must restore an anchor beyond the initial estimated range")
+
 proc testAnchorSurvivesHeightCacheInvalidation() =
   for customLayout in [false, true]:
     var b = newBuilder(fixedMeasureText)
@@ -990,7 +1022,147 @@ proc testSynchronizedLists() =
   require(b.nodes[int(b.nodes[leaderViewport].parent)].size.y == 90,
     "fit pairs must reserve the shared horizontal scrollbar")
 
+proc testAnchoredViewportMeasurementsAndEditFrame() =
+  var b = newBuilder(fixedMeasureText)
+  var context = TestListContext(changedItemIndex: 1, changedItemHeight: 800)
+  var storage: UiAnchoredVirtualListStorage = nil
+  template frame() =
+    context.builtIndices.setLen(0)
+    discard b.beginUiFrame(200, 100)
+    storage = b.anchoredVirtualList(100, 30, buildVariableHeightItem,
+      cast[int](context.addr))
+    b.endUiFrame(buildRenderCommands = false)
+  frame()
+  storage.setViewportPosition(20, -5)
+  frame()
+  require(storage.getViewportPosition() ==
+    UiListViewportPosition(itemIndex: 20, pixelOffset: -5),
+    "offscreen tall measurements must not determine the viewport")
+  # Simulate a deletion above the viewport, before any later layout refresh.
+  storage.clearMeasuredHeights()
+  storage.setViewportPosition(19, -5)
+  context.changedItemHeight = 20
+  frame()
+  require(storage.getViewportPosition() ==
+    UiListViewportPosition(itemIndex: 19, pixelOffset: -5),
+    "the first deletion frame must preserve the remapped local viewport")
+  require(context.builtIndices == @[19, 20, 21],
+    "measurement must fill the deletion frame without visiting preceding rows")
+  storage.clearMeasuredHeights()
+  frame()
+  require(storage.getViewportPosition().pixelOffset == -5,
+    "a later cache invalidation must not move visible content")
+
+proc testAnchoredShrinkAndLocalBounds() =
+  var b = newBuilder(fixedMeasureText)
+  var context = TestListContext(changedItemIndex: 5, changedItemHeight: 500)
+  var storage: UiAnchoredVirtualListStorage = nil
+  template frame() =
+    context.builtIndices.setLen(0)
+    discard b.beginUiFrame(200, 100)
+    storage = b.anchoredVirtualList(30, 1, buildVariableHeightItem, cast[int](context.addr))
+    b.endUiFrame(buildRenderCommands = false)
+  frame()
+  storage.setViewportPosition(5, -200)
+  frame()
+  context.changedItemHeight = 20
+  frame()
+  require(storage.getViewportPosition().itemIndex == 5,
+    "a shrinking partially visible image must not spend its obsolete inset on following rows")
+  require(storage.getViewportPosition().pixelOffset == -200,
+    "temporary shrinkage must retain the original anchor inset")
+  let visible = storage.visibleItemRange()
+  require(visible.last > visible.first, "the shrink frame must immediately expose following rows")
+  context.changedItemHeight = 500
+  frame()
+  require(storage.getViewportPosition().pixelOffset == -200,
+    "restoring an image must recover its original viewport position")
+  storage.setViewportPosition(26, -5)
+  frame()
+  require(storage.getViewportPosition().itemIndex == 26,
+    "an underestimated global height must not clamp a valid local viewport")
+  storage.setViewportPosition(29, 0)
+  frame()
+  let lastTop = storage.itemViewportTop(29)
+  require(lastTop + storage.itemHeight(29) == storage.viewportHeight,
+    "actual document end must clamp and backfill in the same frame")
+  storage.scrollByY(-10000)
+  frame()
+  require(storage.getViewportPosition() == UiListViewportPosition(itemIndex: 0, pixelOffset: 0),
+    "relative scrolling must clamp at the actual start")
+
+proc testAnchoredCaretRevealAndWheel() =
+  var b = newBuilder(fixedMeasureText)
+  var context = TestListContext(changedItemIndex: 5, changedItemHeight: 500)
+  var storage: UiAnchoredVirtualListStorage = nil
+  template frame(input = default(UiInputSnapshot)) =
+    context.builtIndices.setLen(0)
+    discard b.beginUiFrame(200, 100, input)
+    storage = b.anchoredVirtualList(100, 30, buildVariableHeightItem, cast[int](context.addr))
+    b.endUiFrame(buildRenderCommands = false)
+  frame()
+  discard storage.scrollToItemAtOffset(5, 40)
+  frame()
+  discard storage.scrollToItem(5, 100, 5, false, false, rangeHeight = 20)
+  frame()
+  require(storage.itemViewportTop(5) == 40,
+    "revealing a visible caret must not recenter its tall image row")
+  storage.scrollSpeed = 20
+  frame(UiInputSnapshot(mouse: vec2(10, 10)))
+  let before = storage.itemViewportTop(5)
+  frame(UiInputSnapshot(mouse: vec2(10, 10), wheel: vec2(0, -1)))
+  for tick in 0..<60: frame()
+  require(abs(storage.itemViewportTop(5) - (before - 20)) < 0.001'f32,
+    "anchored wheel animation must retain exactly the requested distance")
+  context.changedItemHeight = 20
+  discard storage.scrollToItem(5, 100, 0, false, false)
+  frame()
+  require(abs(storage.itemViewportTop(5) - (before - 20)) < 0.001'f32,
+    "a stale tall-row sample must not move a now-visible measured target")
+
+proc testAnchoredFitEmptyAndTerminal() =
+  for capped in [false, true]:
+    var b = newBuilder(fixedMeasureText)
+    var context = TestListContext(changedItemIndex: -1)
+    discard b.beginUiFrame(200, 400)
+    b.node:
+      discard b.fillX().fitY()
+      if capped: discard b.maxHeight(60)
+      let storage = b.anchoredVirtualList(4, 30, buildVariableHeightItem, cast[int](context.addr))
+      require(storage.viewportHeight == (if capped: 60.0'f32 else: 140.0'f32),
+        "anchored fit sizing must resolve immediately")
+      require(b.nodes[storage.scrollbarTrackIndex].size.x == (if capped: 10.0'f32 else: 0.0'f32),
+        "fit scrollbar visibility must use resolved geometry")
+      require((b.nodes[storage.scrollbarThumbIndex].size.y > 0) == capped,
+        "the immediate build must size the subsequently created thumb")
+    b.endUiFrame(buildRenderCommands = false)
+  var b = newBuilder(fixedMeasureText)
+  var context = TestListContext(changedItemIndex: -1)
+  var storage: UiAnchoredVirtualListStorage = nil
+  template frame(count: int) =
+    context.builtIndices.setLen(0)
+    discard b.beginUiFrame(200, 100)
+    storage = b.anchoredVirtualList(count, 30, buildVariableHeightItem, cast[int](context.addr))
+    b.endUiFrame(buildRenderCommands = false)
+  frame(100)
+  discard storage.scrollToItem(50, 100, 0, true, false)
+  frame(0)
+  require(storage.visibleItemRange() == (0, -1), "empty collections must discard pending reveals")
+  frame(100)
+  require(storage.getViewportPosition() == UiListViewportPosition(itemIndex: 0, pixelOffset: 0),
+    "repopulating an empty list must not restore a stale reveal")
+  b.backendType = UiBackendType.Terminal
+  storage.scrollByY(0.5)
+  frame(100)
+  require(storage.getViewportPosition().pixelOffset == -1,
+    "terminal vertical positions must align to cells")
+
 proc runTests() =
+  testAnchoredFitEmptyAndTerminal()
+  testAnchoredViewportMeasurementsAndEditFrame()
+  testAnchoredShrinkAndLocalBounds()
+  testAnchoredCaretRevealAndWheel()
+  testAnchorClampsAfterMeasuringExposedRows()
   testSynchronizedLists()
   testTransientHeightsFillViewport()
   testMeasuredCursorVisibilityAfterInvalidation()
@@ -1019,7 +1191,13 @@ proc runTests() =
   testFitParentCapsAtMaxHeightWithScrollbar()
 
 when isMainModule:
-  when defined(nuiHorizontalScrollTests):
+  when defined(nuiAnchoredListTests):
+    testAnchoredFitEmptyAndTerminal()
+    testAnchoredViewportMeasurementsAndEditFrame()
+    testAnchoredShrinkAndLocalBounds()
+    testAnchoredCaretRevealAndWheel()
+  elif defined(nuiHorizontalScrollTests):
+    testAnchorClampsAfterMeasuringExposedRows()
     testSynchronizedLists()
     testTransientHeightsFillViewport()
     testMeasuredCursorVisibilityAfterInvalidation()

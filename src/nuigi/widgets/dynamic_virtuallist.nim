@@ -32,17 +32,16 @@ type UiScrollbarMarker* = object
   hFrac*: float32
   color*: UiColor
 
-type UiDynamicVirtualListStorage* = ref object of UiNodeStorageData
+type UiVariableListStorage* = ref object of UiNodeStorageData
+  ## Shared measurements and horizontal/scrollbar geometry, not vertical policy.
   heights*: seq[UiDynamicVirtualListHeight]
-  renderedItemIndexes: seq[int]
   measuredHeightTotal*: float32
-  itemCount: int
-  heightHint: float32
-  scrollOffsetY*: float32
+  itemCount*: int
+  heightHint*: float32
   scrollOffsetX*: float32
   maxItemWidth*: float32
   viewportWidth*: float32
-  horizontalScroll: bool
+  horizontalScroll*: bool
   horizontalScrollbarTrackIndex*: int
   horizontalScrollbarThumbIndex*: int
   pendingHorizontalRange: bool
@@ -50,6 +49,15 @@ type UiDynamicVirtualListStorage* = ref object of UiNodeStorageData
   horizontalRangeEnd: float32
   scrollSpeed*: float32 ## Distance per wheel unit on either axis.
   scrollFrequency*: float32 ## Positive spring response rate; higher values settle faster.
+  viewportHeight*: float32
+  scrollbarTrackIndex*: int
+  scrollbarThumbIndex*: int
+  scrollbarMarkers*: seq[UiScrollbarMarker]
+  scrollbarMarkerCommands: seq[UiRenderCommand]
+
+type UiDynamicVirtualListStorage* = ref object of UiVariableListStorage
+  renderedItemIndexes: seq[int]
+  scrollOffsetY*: float32
   scrollVelocityY: float32
   scrollRemainingY: float32
   scrollAnimationOffsetY: float32
@@ -66,11 +74,6 @@ type UiDynamicVirtualListStorage* = ref object of UiNodeStorageData
   measuredScrollMargin: float32
   measuredScrollCenter: bool
   measuredScrollCenterOffscreen: bool
-  viewportHeight*: float32
-  scrollbarTrackIndex*: int
-  scrollbarThumbIndex*: int
-  scrollbarMarkers*: seq[UiScrollbarMarker]
-  scrollbarMarkerCommands: seq[UiRenderCommand]
   synchronized: bool
   synchronizedPeers: seq[tuple[storage: UiDynamicVirtualListStorage, viewportIndex: int]]
 
@@ -111,7 +114,7 @@ proc getOrCreateDynamicVirtualListStorage*(b: var UiBuilder, node: ptr UiNode): 
   b.nodeStorage(node, storage)
   return storage
 
-proc sampleIndex(storage: UiDynamicVirtualListStorage, itemIndex: int): int =
+proc sampleIndex*(storage: UiVariableListStorage, itemIndex: int): int =
   var low = 0
   var high = storage.heights.len
   while low < high:
@@ -122,7 +125,7 @@ proc sampleIndex(storage: UiDynamicVirtualListStorage, itemIndex: int): int =
       high = middle
   low
 
-proc cacheHeight(storage: UiDynamicVirtualListStorage, itemIndex: int, height: float32): float32 =
+proc cacheHeight*(storage: UiVariableListStorage, itemIndex: int, height: float32): float32 =
   let index = storage.sampleIndex(itemIndex)
   if index < storage.heights.len and storage.heights[index].itemIndex == itemIndex:
     result = height - storage.heights[index].height
@@ -141,18 +144,18 @@ proc cacheHeight(storage: UiDynamicVirtualListStorage, itemIndex: int, height: f
   storage.measuredHeightTotal += height
   result = height - storage.heightHint
 
-proc trimHeights(storage: UiDynamicVirtualListStorage, itemCount: int) =
+proc trimHeights*(storage: UiVariableListStorage, itemCount: int) =
   while storage.heights.len > 0 and storage.heights[^1].itemIndex >= itemCount:
     storage.measuredHeightTotal -= storage.heights[^1].height
     storage.heights.setLen(storage.heights.len - 1)
 
-proc estimatedItemHeight(storage: UiDynamicVirtualListStorage, itemIndex: int, heightHint: float32): float32 =
+proc estimatedItemHeight(storage: UiVariableListStorage, itemIndex: int, heightHint: float32): float32 =
   let index = storage.sampleIndex(itemIndex)
   if index < storage.heights.len and storage.heights[index].itemIndex == itemIndex:
     return storage.heights[index].height
   heightHint
 
-proc estimatedItemTop(storage: UiDynamicVirtualListStorage, itemIndex: int, heightHint: float32): float32 =
+proc estimatedItemTop(storage: UiVariableListStorage, itemIndex: int, heightHint: float32): float32 =
   result = itemIndex.float32 * heightHint
   for sampleIndex in 0 ..< storage.heights.len:
     let sample = storage.heights[sampleIndex]
@@ -160,25 +163,25 @@ proc estimatedItemTop(storage: UiDynamicVirtualListStorage, itemIndex: int, heig
       break
     result += sample.height - heightHint
 
-proc updateMeasuredHeightTotal*(storage: UiDynamicVirtualListStorage) =
+proc updateMeasuredHeightTotal*(storage: UiVariableListStorage) =
   storage.measuredHeightTotal = 0
   for heightIndex in 0 ..< storage.heights.len:
     let h = storage.heights[heightIndex]
     storage.measuredHeightTotal += h.height
 
-proc estimatedTotalHeight*(storage: UiDynamicVirtualListStorage, itemCount: int, heightHint: float32): float32 =
+proc estimatedTotalHeight*(storage: UiVariableListStorage, itemCount: int, heightHint: float32): float32 =
   let knownCount = min(storage.heights.len, max(0, itemCount))
   max(0.0'f32,
     storage.measuredHeightTotal + (max(0, itemCount) - knownCount).float32 * max(1.0'f32, heightHint))
 
-proc itemTop*(storage: UiDynamicVirtualListStorage, itemIndex: int): float32 =
+proc itemTop*(storage: UiVariableListStorage, itemIndex: int): float32 =
   ## Estimated content-space top of `itemIndex` (measured heights where known,
   ## height hint elsewhere).
   if storage == nil:
     return 0.0'f32
   storage.estimatedItemTop(max(0, itemIndex), max(1.0'f32, storage.heightHint))
 
-proc itemHeight*(storage: UiDynamicVirtualListStorage, itemIndex: int): float32 =
+proc itemHeight*(storage: UiVariableListStorage, itemIndex: int): float32 =
   if storage == nil:
     return 0.0'f32
   storage.estimatedItemHeight(itemIndex, max(1.0'f32, storage.heightHint))
@@ -207,24 +210,31 @@ proc preserveItemAnchorAfterMeasurement*(storage: UiDynamicVirtualListStorage,
     itemIndex: int) =
   ## Preserve the viewport position of an estimated row while the next build
   ## replaces height hints with measurements (e.g. after cache invalidation).
+  ## Provisional range clamps are reconciled after measuring exposed rows.
   if storage == nil:
     return
   storage.measurementAnchorItem = max(0, itemIndex)
   storage.measurementAnchorTop = storage.itemTop(storage.measurementAnchorItem)
   storage.pendingMeasurementAnchor = true
 
-proc clearMeasuredWidths*(storage: UiDynamicVirtualListStorage) =
+proc clearMeasuredWidths*(storage: UiVariableListStorage) =
   ## Forget the widest rendered row after content changes. Scrolling and
   ## viewport resizing deliberately retain this measurement.
   if storage != nil:
     storage.maxItemWidth = 0.0'f32
 
-proc scrollByX*(storage: UiDynamicVirtualListStorage, deltaX: float32) =
+proc setHorizontalScrolling*(storage: UiVariableListStorage, enabled: bool) =
+  storage.horizontalScroll = enabled
+  if not enabled:
+    storage.scrollOffsetX = 0
+    storage.pendingHorizontalRange = false
+
+proc scrollByX*(storage: UiVariableListStorage, deltaX: float32) =
   if storage != nil and storage.horizontalScroll and deltaX != 0.0'f32:
     storage.pendingHorizontalRange = false
     storage.scrollOffsetX += deltaX
 
-proc requestHorizontalRangeVisible*(storage: UiDynamicVirtualListStorage,
+proc requestHorizontalRangeVisible*(storage: UiVariableListStorage,
     firstX, lastX: float32) =
   ## Content-space bounds, resolved after row measurement with the final
   ## viewport width. Include the caret width to keep line-end cursors visible.
@@ -390,7 +400,7 @@ proc visibleItemRange*(storage: UiDynamicVirtualListStorage): tuple[first, last:
     itemTop = nextItemTop
   result = (first, itemIndex)
 
-proc applyFitListSizes(b: var UiBuilder, viewportIdx, listRootIdx, trackIdx: int,
+proc applyFitListSizes*(b: var UiBuilder, viewportIdx, listRootIdx, trackIdx: int,
     rowsH, viewportPadY, listPadY, listContentW, scrollbarWidth: float32,
     needsScroll: bool, horizontalScrollbarHeight: float32 = 0.0'f32) {.gcsafe, raises: [].} =
   ## Resize a fitY-parented list (root, viewport, scrollbar track) to `rowsH`
@@ -421,22 +431,22 @@ proc applyFitListSizes(b: var UiBuilder, viewportIdx, listRootIdx, trackIdx: int
     track.size.y = rowsH + viewportPadY
     b.clampNodeSize(track)
 
-proc renderedRowWidth(b: var UiBuilder, nodeIdx: int): float32 =
+proc renderedRowWidth*(b: var UiBuilder, nodeIdx: int): float32 =
   let node = b.frame.nodes[nodeIdx].addr
   # Viewport-filling containers and spacers are not content measurements.
   result = if FillX in node.flags or AnchorX in node.flags: 0.0'f32 else: node.size.x
   for childIdx in b.children(nodeIdx):
     result = max(result, b.frame.nodes[childIdx].pos.x + b.renderedRowWidth(childIdx))
 
-proc horizontalScrollbarHeight(b: UiBuilder,
-    storage: UiDynamicVirtualListStorage, viewportWidth: float32): float32 =
+proc horizontalScrollbarHeight*(b: UiBuilder,
+    storage: UiVariableListStorage, viewportWidth: float32): float32 =
   if storage.horizontalScroll and storage.maxItemWidth > viewportWidth:
     if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 10.0'f32
   else:
     0.0'f32
 
-proc updateHorizontalScrollbar(b: var UiBuilder, viewportIdx: int,
-    storage: UiDynamicVirtualListStorage, resolveRange = false) =
+proc updateHorizontalScrollbar*(b: var UiBuilder, viewportIdx: int,
+    storage: UiVariableListStorage, resolveRange = false) =
   let viewport = b.frame.nodes[viewportIdx].addr
   let style = b.nodeStyle(viewport)
   storage.viewportWidth = max(0.0'f32, viewport.size.x - style.paddingX * 2.0'f32)
@@ -550,7 +560,12 @@ proc dynamicVirtualListBuild(b: var UiBuilder, nodeIdx: int, propagateFitSizes: 
         fitNeedsScrollPre)
 
   let unclampedScrollOffset = storage.scrollOffsetY
-  storage.scrollOffsetY = clamp(storage.scrollOffsetY, 0.0'f32, scrollRange)
+  let measurementAnchorPixelOffset = storage.measurementAnchorTop - unclampedScrollOffset
+  let initialScrollRange = if storage.pendingMeasurementAnchor:
+      max(scrollRange, storage.itemTop(storage.measurementAnchorItem))
+    else:
+      scrollRange
+  storage.scrollOffsetY = clamp(storage.scrollOffsetY, 0.0'f32, initialScrollRange)
   if storage.scrollOffsetY != unclampedScrollOffset:
     storage.cancelScrollAnimation()
   if b.backendType == UiBackendType.Terminal:
@@ -578,12 +593,10 @@ proc dynamicVirtualListBuild(b: var UiBuilder, nodeIdx: int, propagateFitSizes: 
   storage.viewportHeight = viewportHeight
   storage.renderedItemIndexes.setLen(0)
   let resolvedMeasurementAnchor = storage.pendingMeasurementAnchor
-  var measurementAnchorTop = storage.measurementAnchorTop
   var resolveMeasuredScrollTo = storage.pendingMeasuredScrollTo
   var peerRows: seq[int] = @[]
 
   while true:
-    var measurementScrollAdjustment = 0.0'f32
     while itemIndex < storage.itemCount:
       let itemTop = storage.estimatedItemTop(itemIndex, heightHint)
       let isLookaheadItem = itemTop >= visibleBottom
@@ -629,7 +642,6 @@ proc dynamicVirtualListBuild(b: var UiBuilder, nodeIdx: int, propagateFitSizes: 
         if (itemTop + previousHeight <= storage.scrollOffsetY or
             preserveFollowingRows) and abs(heightDelta) > 0.0001'f32:
           storage.scrollOffsetY += heightDelta
-          measurementScrollAdjustment += heightDelta
           visibleBottom += heightDelta
           b.nodes[itemNodeIndex].pos.y -= heightDelta
       inc itemIndex
@@ -652,17 +664,15 @@ proc dynamicVirtualListBuild(b: var UiBuilder, nodeIdx: int, propagateFitSizes: 
         if (oldItemTop + previousHeight <= storage.scrollOffsetY or
             preserveFollowingRows) and abs(heightDelta) > 0.0001'f32:
           storage.scrollOffsetY += heightDelta
-          measurementScrollAdjustment += heightDelta
         let correctedItemTop = storage.estimatedItemTop(renderedItemIndex, heightHint)
         b.nodes[itemNodeIdx].pos.y = correctedItemTop - storage.scrollOffsetY
         inc renderedListIndex
     if resolvedMeasurementAnchor:
       let anchorTop = storage.itemTop(storage.measurementAnchorItem)
-      let delta = anchorTop - measurementAnchorTop - measurementScrollAdjustment
+      let delta = anchorTop - measurementAnchorPixelOffset - storage.scrollOffsetY
       storage.shiftScrollOffset(delta)
       for rowIdx in b.children(nodeIdx):
         b.frame.nodes[rowIdx].pos.y -= delta
-      measurementAnchorTop = anchorTop
       storage.pendingMeasurementAnchor = false
     viewport = b.frame.nodes[nodeIdx].addr
     if storage.horizontalScroll:
@@ -781,6 +791,10 @@ proc dynamicVirtualListBuild(b: var UiBuilder, nodeIdx: int, propagateFitSizes: 
           storage.scrollOffsetY / finalRange * max(0.0'f32, storage.viewportHeight - thumb.size.y)
         else: 0.0'f32
     visibleBottom = storage.scrollOffsetY + storage.viewportHeight
+    if resolvedMeasurementAnchor:
+      visibleBottom = max(visibleBottom,
+        storage.itemTop(storage.measurementAnchorItem) - measurementAnchorPixelOffset +
+          storage.viewportHeight)
     # Measurements, anchor restoration and final sizing can expose more rows
     # than the cached range. Append them now, rather than leaving a frame gap.
     if itemIndex >= storage.itemCount or
@@ -851,7 +865,7 @@ proc dynamicVirtualListDeferredBuild(b: var UiBuilder, nodeIdx: int, rawData: in
       b.anythingAnimating = true
   b.dynamicVirtualListBuild(nodeIdx, true)
 
-proc dynamicVirtualListScrollbarMarkersBuild(b: var UiBuilder, nodeIdx: int, rawData: int) {.gcsafe, raises: [].} =
+proc dynamicVirtualListScrollbarMarkersBuild*(b: var UiBuilder, nodeIdx: int, rawData: int) {.gcsafe, raises: [].} =
   ## Emit scrollbar marker rects inside the scrollbar-background node (nodeIdx).
   ## Runs deferred so the track size is resolved; rects are node-local, like the
   ## highlight layer's CmdRectFill commands. Markers live on the viewport's list
@@ -877,7 +891,7 @@ proc dynamicVirtualListScrollbarMarkersBuild(b: var UiBuilder, nodeIdx: int, raw
       let data = b.nodeStorageGet(b.frame.nodes[viewportIdx].addr)
       if data == nil:
         return
-      let storage = cast[UiDynamicVirtualListStorage](data)
+      let storage = cast[UiVariableListStorage](data)
       if storage.scrollbarMarkers.len == 0:
         return
       let w = b.frame.nodes[nodeIdx].size.x
