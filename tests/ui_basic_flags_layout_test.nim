@@ -89,6 +89,253 @@ proc createTestCache(context: pointer, width, height: int): UiImageId {.nimcall,
 proc freeTestCache(context: pointer, image: UiImageId) {.nimcall, gcsafe, raises: [].} =
   inc cast[ptr CacheTestState](context).freed
 
+type SvgTestState = object
+  calls, width, height: int
+
+proc testSvgProvider(context: pointer, source: string, width, height: int): UiSvgImage
+    {.nimcall, gcsafe, raises: [].} =
+  let state = cast[ptr SvgTestState](context)
+  inc state.calls
+  state.width = width
+  state.height = height
+  UiSvgImage(imageId: UiImageId(87), uv0: vec2(0.25, 0.125), uv1: vec2(0.5, 0.75))
+
+block svgProviderRendering:
+  for mesh in [false, true]:
+    var state = SvgTestState()
+    var b = newBuilder(fixedMeasureText)
+    b.rasterizeSvgFn = testSvgProvider
+    b.svgUserData = state.addr
+    discard b.beginUiFrame(300, 200)
+    var index = -1
+    b.node:
+      index = b.currentNodeIndex
+      discard b.position(30, 20).padding(0).transformPivot(0, 0).transformScale(2)
+      require(b.svg("<svg/>", 20.25, 12.5, rgba(1.0, 0.5, 0.25, 0.5)), "SVG must use provider")
+    b.endUiFrame(buildMeshRenderCommands = mesh)
+    require(state.calls == 1 and state.width == 21 and state.height == 13,
+      "SVG provider must receive rounded-up pixel dimensions")
+    var draws = 0
+    for command in b.frameOutput.commands:
+      if command.kind == CmdRawVertices and command.imageId.uint64 == 87:
+        inc draws
+        let expected = if mesh: vec2(70.5, 45) else: vec2(50.25, 32.5)
+        require(command.vertexData[2].pos == expected, "SVG must follow layout and transforms")
+        require(command.vertexData[0].uv == vec2(0.25, 0.125) and
+          command.vertexData[2].uv == vec2(0.5, 0.75), "SVG must preserve atlas UVs")
+        let color = command.vertexData[0].color
+        require(color.r == 0.5 and color.g == 0.25 and color.b == 0.125 and color.a == 0.5 and
+          command.premultipliedAlpha, "SVG opacity must modulate premultiplied RGB and alpha")
+    require(draws == 1, "SVG must emit one quad")
+
+block svgUnsupportedFallback:
+  var state = SvgTestState()
+  var b = newTestBuilder()
+  b.node:
+    require(not b.svg("<svg/>", 16, 16), "missing provider must permit text fallback")
+  b.rasterizeSvgFn = testSvgProvider
+  b.svgUserData = state.addr
+  b.backendType = UiBackendType.Terminal
+  b.node:
+    require(not b.svg("<svg/>", 16, 16), "terminal must retain text fallback")
+  require(state.calls == 0, "unsupported backends must not rasterize")
+
+block svgPixelSnapping:
+  for mesh in [false, true]:
+    for snap in [false, true]:
+      for scale in [1.0'f32, 2.0'f32]:
+        var state = SvgTestState()
+        var b = newBuilder(fixedMeasureText)
+        b.rasterizeSvgFn = testSvgProvider
+        b.svgUserData = state.addr
+        discard b.beginUiFrame(300, 200)
+        var index = -1
+        b.node:
+          discard b.position(10.25'f32, 8.5'f32).size(100, 100).padding(0.25'f32)
+            .transformPivot(0, 0).transformOffset(0.4'f32, 0.1'f32).transformScale(scale)
+          b.node:
+            index = b.currentNodeIndex
+            discard b.position(3.2'f32, 4.1'f32)
+            require(b.svg("<svg/>", 14, 14, pixelSnap = snap), "SVG must use provider")
+        b.endUiFrame(buildMeshRenderCommands = mesh)
+        let parentTransform = applyNodeRenderTransform(identityAffine2(),
+          vec2(10.25'f32, 8.5'f32), vec2(0.4'f32, 0.1'f32), 0, vec2(scale))
+        var expected = parentTransform * b.absoluteNodePos(index)
+        if snap and scale == 1:
+          expected = vec2(round(expected.x), round(expected.y))
+        var transforms = @[identityAffine2()]
+        var draws = 0
+        for command in b.frameOutput.commands:
+          case command.kind
+          of CmdTransformPush:
+            transforms.add applyNodeRenderTransform(transforms[^1], command.pivot,
+              command.offset, command.rotation, command.scale)
+          of CmdTransformPop:
+            discard transforms.pop()
+          of CmdRawVertices:
+            if command.imageId.uint64 == 87:
+              inc draws
+              let first = transforms[^1] * command.vertexData[0].pos
+              let last = transforms[^1] * command.vertexData[2].pos
+              require(approxEq(first.x, expected.x) and approxEq(first.y, expected.y),
+                "pixel snapping must use the final translated origin, with opt-out and scale fallback")
+              require(approxEq(last.x - first.x, 14 * scale) and
+                approxEq(last.y - first.y, 14 * scale), "snapping must not distort SVG dimensions")
+              require(command.vertexData[0].uv == vec2(0.25, 0.125) and
+                command.vertexData[2].uv == vec2(0.5, 0.75), "snapping must not change atlas UVs")
+          else:
+            discard
+        require(draws == 1, "pixel-snapped SVG must emit exactly one quad")
+
+block svgWidgetCaching:
+  for mesh in [false, true]:
+    var svgState = SvgTestState()
+    var cacheState = CacheTestState()
+    var b = newBuilder(fixedMeasureText)
+    b.rasterizeSvgFn = testSvgProvider
+    b.svgUserData = svgState.addr
+    b.createCacheTextureFn = createTestCache
+    b.freeCacheTextureFn = freeTestCache
+    b.cacheTextureUserData = cacheState.addr
+    for frame in 0 ..< 3:
+      discard b.beginUiFrame(300, 200)
+      b.node:
+        discard b.size(50, 40).position(30, 20)
+        let hit = b.reuseCachedNode()
+        require(hit == (frame > 0), "SVG widget must reuse its cache")
+        if not hit:
+          b.node:
+            require(b.svg("<svg/>", 16, 16), "cached SVG must use provider")
+      b.endUiFrame(buildMeshRenderCommands = mesh)
+      var captures, svgDraws = 0
+      for command in b.frameOutput.commands:
+        if command.kind == CmdRenderTarget and command.imageId.uint64 != 0:
+          inc captures
+        if command.kind == CmdRawVertices and command.imageId.uint64 == 87:
+          inc svgDraws
+          require(command.vertexData[0].pos == vec2(0, 0), "SVG capture must use root-local coordinates")
+      require(captures == (if frame == 0: 1 else: 0) and svgDraws == captures,
+        "SVG must only be drawn into the widget cache on a miss")
+    require(svgState.calls == 1, "widget cache hits must not call SVG provider")
+    b.clearWidgetCaches()
+
+block meshRenderCulling:
+  var b = newTestBuilder(100, 100)
+  var hidden: seq[int] = @[]
+  var visible: seq[int] = @[]
+  b.node:
+    hidden.add b.currentNodeIndex
+    discard b.position(120, 0).size(20, 20).maskChildren()
+      .transformOffset(10, 0).backgroundColor(rgba(1, 0, 0, 1))
+    b.node:
+      hidden.add b.currentNodeIndex
+      discard b.position(-130, 0).size(20, 20).backgroundColor(rgba(1, 0, 0, 1))
+  b.node:
+    discard b.size(50, 50).padding(5).maskChildren()
+    b.node:
+      hidden.add b.currentNodeIndex
+      discard b.position(40, 0).size(10, 10).backgroundColor(rgba(1, 0, 0, 1))
+    b.node:
+      hidden.add b.currentNodeIndex
+      discard b.position(60, 0).size(10, 10).maskChildren()
+      b.node:
+        hidden.add b.currentNodeIndex
+        discard b.position(-60, 0).size(10, 10).backgroundColor(rgba(1, 0, 0, 1))
+    b.node:
+      visible.add b.currentNodeIndex
+      discard b.position(35, 0).size(10, 10).backgroundColor(rgba(0, 1, 0, 1))
+    b.node:
+      hidden.add b.currentNodeIndex
+      discard b.position(60, 20).size(10, 10).backgroundColor(rgba(1, 0, 0, 1))
+      b.node:
+        visible.add b.currentNodeIndex
+        discard b.position(-60, 0).size(10, 10).backgroundColor(rgba(0, 1, 0, 1))
+  b.node:
+    visible.add b.currentNodeIndex
+    discard b.position(120, 70).size(10, 10).maskChildren()
+      .transformOffset(-100, 0).backgroundColor(rgba(0, 1, 0, 1))
+  b.endUiFrame(buildMeshRenderCommands = true)
+  var draws = 0
+  var clipDepth = 0
+  for command in b.frameOutput.commands:
+    require(int(command.nodeIndex) notin hidden, "invisible nodes must not emit mesh commands")
+    if command.kind == CmdClipPush: inc clipDepth
+    if command.kind == CmdClipPop: dec clipDepth
+    require(clipDepth >= 0, "culling must preserve clip stack balance")
+    if command.kind == CmdRawVertices:
+      require(int(command.nodeIndex) in visible, "unexpected mesh draw after culling")
+      inc draws
+      if int(command.nodeIndex) == visible[^1]:
+        require(approxEq(command.vertexData[0].pos.x, 20),
+          "culled transforms must not leak into visible siblings")
+  require(draws == visible.len, "partial overlaps and overflowing unmasked descendants must render")
+  require(clipDepth == 0, "culling must leave the clip stack balanced")
+
+block meshCullingUsesGeometryBounds:
+  var b = newBuilder(fixedMeasureText, antialiasMeshWidth = 2)
+  discard b.beginUiFrame(100, 100)
+  var fringeIndex = -1
+  var customIndex = -1
+  var hiddenIndex = -1
+  b.node:
+    fringeIndex = b.currentNodeIndex
+    discard b.position(-10.5, 0).size(10, 10).maskChildren()
+      .backgroundColor(rgba(0, 1, 0, 1))
+  for outside in [false, true]:
+    b.node:
+      if outside:
+        hiddenIndex = b.currentNodeIndex
+      else:
+        customIndex = b.currentNodeIndex
+      discard b.position(120, 20).size(10, 10)
+      var vertices = b.frame.arena[].allocArray(3, UiVertex)
+      let x = if outside: 0.0'f32 else: -110.0'f32
+      vertices[0] = UiVertex(pos: vec2(x, 0), color: rgba(0, 1, 0, 1))
+      vertices[1] = UiVertex(pos: vec2(x + 10, 0), color: rgba(0, 1, 0, 1))
+      vertices[2] = UiVertex(pos: vec2(x, 10), color: rgba(0, 1, 0, 1))
+      var commands = b.frame.arena[].allocArray(1, UiRenderCommand)
+      commands[0] = UiRenderCommand(kind: CmdRawVertices, nodeIndex: -1,
+        vertexData: vertices.data, vertexCount: 3, vertexCoordinatesLocal: true)
+      discard b.customRenderCommands(commands)
+  b.endUiFrame(buildMeshRenderCommands = true)
+  var fringeDraws = 0
+  var customDraws = 0
+  for command in b.frameOutput.commands:
+    require(command.nodeIndex != hiddenIndex.int32, "offscreen custom meshes must be culled")
+    if command.kind == CmdRawVertices:
+      if command.nodeIndex == fringeIndex.int32: inc fringeDraws
+      if command.nodeIndex == customIndex.int32: inc customDraws
+  require(fringeDraws == 1, "an antialias fringe crossing the viewport must remain visible")
+  require(customDraws == 1, "custom meshes may overflow an unmasked node into view")
+
+block meshCacheCaptureCullingBounds:
+  var state = CacheTestState()
+  var b = newBuilder(fixedMeasureText)
+  b.createCacheTextureFn = createTestCache
+  b.freeCacheTextureFn = freeTestCache
+  b.cacheTextureUserData = state.addr
+  discard b.beginUiFrame(50, 50)
+  var childIndex = -1
+  b.node:
+    discard b.position(100, 0).size(200, 80).maskChildren()
+    discard b.reuseCachedNode()
+    b.node:
+      childIndex = b.currentNodeIndex
+      discard b.position(150, 0).size(10, 10).maskChildren()
+        .backgroundColor(rgba(0, 1, 0, 1))
+  b.endUiFrame(buildMeshRenderCommands = true)
+  var capture = false
+  var capturedChild = false
+  for command in b.frameOutput.commands:
+    if command.kind == CmdRenderTarget:
+      capture = command.imageId.uint64 != 0
+    elif command.kind == CmdRawVertices:
+      require(capture, "offscreen cached roots must not emit a screen draw")
+      if command.nodeIndex == childIndex.int32:
+        capturedChild = true
+  require(capturedChild, "cache captures must cull against texture bounds, not viewport bounds")
+  b.clearWidgetCaches()
+
 block widgetCaching:
   for mesh in [false, true]:
     var state = CacheTestState()
