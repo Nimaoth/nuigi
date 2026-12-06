@@ -207,7 +207,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path native-demo | Out-Null
           Copy-Item bin/demo.exe native-demo/
-          Copy-Item bin/demo-nimony.exe native-demo/
           Copy-Item bin/*.dll native-demo/
           Copy-Item *.dxil native-demo/
           Copy-Item assets native-demo/assets -Recurse
