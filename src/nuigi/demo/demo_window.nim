@@ -10,7 +10,7 @@ include nuigi/util/compat2
 import std/[math, assertions, random]
 import nuigi/demo/[intro, big_example, faq_tree_table]
 import nuigi, nuigi/widgets, nuigi/layout/flex, nuigi/widgets/[plot, tree_table]
-import nuigi/widgets/dynamic_virtuallist
+import nuigi/widgets/[dynamic_virtuallist, anchored_virtuallist]
 import nuigi/core/[vecmath, arena, array_view]
 import nuigi/debug/profiler
 
@@ -980,12 +980,13 @@ proc buildAllWidgetsExample*(b: var UiBuilder) =
                 discard
 
 # ---------------------------------------------------------------------------
-# Type 5 — complex widgets (virtual list + dynamic virtual list)
+# Type 5 — complex widgets (fixed, dynamic and anchored virtual lists)
 # ---------------------------------------------------------------------------
 
 var cvScroll = 0.0
 var cvItemCount = 200
 var cvFitItemCount = 3
+var cvAnchoredFitItemCount = 3
 
 proc cvFixedItem(b: var UiBuilder, itemIndex: int, userData: int) =
   discard b.fillX().fitY().paddingRelative(6.0'f32 / demoBaseFontSize)
@@ -1010,7 +1011,7 @@ proc buildComplexWidgetsExample*(b: var UiBuilder) =
       .gapRelative(8.0'f32 / demoBaseFontSize)
     discard b.backgroundColor(b.themeStyle(UiStyleIndexPanel)[].fillColor)
 
-    b.label("Complex widgets: virtualList (fixed-height rows) and dynamicVirtualList (variable-height rows)"):
+    b.label("Complex widgets: virtualList (fixed-height rows), dynamicVirtualList and anchoredVirtualList (variable-height rows)"):
       discard b.textColor(b.themeTextStyle(UiStyleIndexHeadingText)[].textColor)
 
     var count = cvItemCount.float32
@@ -1077,6 +1078,14 @@ proc buildComplexWidgetsExample*(b: var UiBuilder) =
           if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 40.0'f32,
           cvDynItem)
 
+      nameCell("anchoredVirtualList", "Variable row heights; only renders visible rows. Keeps an item anchor and local pixel offset stable as measured heights change, with estimates used for the scrollbar.")
+      b.node:
+        discard b.fillX().heightRelative(220.0'f32 / demoBaseFontSize)
+          .paddingRelative(4.0'f32 / demoBaseFontSize)
+        discard b.anchoredVirtualList(cvItemCount,
+          if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 40.0'f32,
+          cvDynItem)
+
       nameCell("dynamicVirtualList (fit)", "Sizes its height to the rows up to a maximum height of 220 pixels; the scrollbar only appears when the rows exceed it. Add or remove items to watch it grow, cap, and shrink again.")
       b.layoutVertical:
         discard b.fillX().heightRelative(250.0'f32 / demoBaseFontSize)
@@ -1095,6 +1104,27 @@ proc buildComplexWidgetsExample*(b: var UiBuilder) =
             .maxHeight(if b.backendType == UiBackendType.Terminal: 10.0'f32 else: 220.0'f32)
             .paddingRelative(4.0'f32 / demoBaseFontSize)
           discard b.dynamicVirtualList(cvFitItemCount,
+            if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 40.0'f32,
+            cvDynItem)
+
+      nameCell("anchoredVirtualList (fit)", "Sizes its height to the rows up to a maximum height of 220 pixels, like the dynamic list. Add or remove items to watch it grow, cap, and shrink again.")
+      b.layoutVertical:
+        discard b.fillX().heightRelative(250.0'f32 / demoBaseFontSize)
+          .paddingRelative(4.0'f32 / demoBaseFontSize)
+          .gapRelative(4.0'f32 / demoBaseFontSize)
+        b.layoutHorizontal:
+          discard b.fitX().fitY()
+          b.demoHorizontalGap(4.0'f32)
+          if b.button("Add item"):
+            inc cvAnchoredFitItemCount
+          if b.button("Remove item"):
+            cvAnchoredFitItemCount = max(0, cvAnchoredFitItemCount - 1)
+          b.label("Items: " & $cvAnchoredFitItemCount)
+        b.node:
+          discard b.fillX().fitY()
+            .maxHeight(if b.backendType == UiBackendType.Terminal: 10.0'f32 else: 220.0'f32)
+            .paddingRelative(4.0'f32 / demoBaseFontSize)
+          discard b.anchoredVirtualList(cvAnchoredFitItemCount,
             if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 40.0'f32,
             cvDynItem)
 
