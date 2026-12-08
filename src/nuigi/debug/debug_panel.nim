@@ -1,6 +1,6 @@
 ## In-application diagnostics panel for inspecting a live nuigi builder.
 ##
-## Provides allocation-light DFS traversal of the previous frame's node tree,
+## Provides allocation-light DFS traversal of current or previous frame nodes,
 ## virtualized node details, source navigation, UI memory and command statistics,
 ## animation counts, and event-trace controls. It is debug tooling rather than
 ## part of the widget API.
@@ -31,21 +31,37 @@ proc initDebugTreeCursor*(rootIdx: int): DebugTreeCursor =
   DebugTreeCursor(nodeIdx: rootIdx, depth: 0, valid: rootIdx >= 0)
 
 # Advances one step in DFS pre-order (descend, then next sibling, then parent's next sibling).
-proc advance*(cursor: var DebugTreeCursor, nodes: openArray[UiNode], cutoff: int) =
+proc advance*(cursor: var DebugTreeCursor, nodes: openArray[UiNode], cutoff: int,
+    excludedIdx = -1, excludedOutlineIdx = -1) =
   if not cursor.valid:
     return
   let cur = cursor.nodeIdx
   let tail = int(nodes[cur].lastChild)
-  if tail >= 0 and tail < cutoff:
-    let firstChild = int(nodes[tail].nextSibling)
-    cursor.parentStack.add(DebugCursorFrame(parentIdx: cur.int32, lastChildIdx: tail.int32))
-    cursor.nodeIdx = firstChild
-    cursor.depth += 1
-    return
+  if tail >= 0:
+    let first = int(nodes[tail].nextSibling)
+    var child = first
+    var firstIncluded = -1
+    var lastIncluded = -1
+    while true:
+      if child < cutoff and child != excludedIdx and child != excludedOutlineIdx:
+        if firstIncluded < 0:
+          firstIncluded = child
+        lastIncluded = child
+      if child == tail:
+        break
+      child = int(nodes[child].nextSibling)
+    if firstIncluded >= 0:
+      cursor.parentStack.add(DebugCursorFrame(parentIdx: cur.int32, lastChildIdx: lastIncluded.int32))
+      cursor.nodeIdx = firstIncluded
+      cursor.depth += 1
+      return
   while cursor.parentStack.len > 0:
     let frame = cursor.parentStack[^1]
     if cursor.nodeIdx != int(frame.lastChildIdx):
-      cursor.nodeIdx = int(nodes[cursor.nodeIdx].nextSibling)
+      var next = int(nodes[cursor.nodeIdx].nextSibling)
+      while next >= cutoff or next == excludedIdx or next == excludedOutlineIdx:
+        next = int(nodes[next].nextSibling)
+      cursor.nodeIdx = next
       return
     cursor.parentStack.setLen(cursor.parentStack.len - 1)
     cursor.nodeIdx = int(frame.parentIdx)
@@ -53,24 +69,38 @@ proc advance*(cursor: var DebugTreeCursor, nodes: openArray[UiNode], cutoff: int
   cursor.valid = false
 
 # Skips the cursor forward by n steps from its current position.
-proc skipToN*(cursor: var DebugTreeCursor, nodes: openArray[UiNode], cutoff: int, n: int) =
+proc skipToN*(cursor: var DebugTreeCursor, nodes: openArray[UiNode], cutoff: int, n: int,
+    excludedIdx = -1, excludedOutlineIdx = -1) =
   for _ in 0 ..< n:
     if not cursor.valid:
       break
-    cursor.advance(nodes, cutoff)
+    cursor.advance(nodes, cutoff, excludedIdx, excludedOutlineIdx)
 
 # Returns the DFS pre-order index of targetNodeIdx, or -1 if not found.
-proc dfsIndexOf*(nodes: openArray[UiNode], cutoff, targetNodeIdx: int): int =
+proc dfsIndexOf*(nodes: openArray[UiNode], cutoff, targetNodeIdx: int,
+    excludedIdx = -1, excludedOutlineIdx = -1): int =
+  if cutoff <= 0:
+    return -1
   var cursor = initDebugTreeCursor(0)
   var i = 0
   while cursor.valid:
     if cursor.nodeIdx == targetNodeIdx:
       return i
-    cursor.advance(nodes, cutoff)
+    cursor.advance(nodes, cutoff, excludedIdx, excludedOutlineIdx)
     inc i
   -1
 
-proc applyDebugOutlineToNode(b: var UiBuilder, targetId: UiNodeId, cutoff: int) =
+proc debugTreeCount(nodes: openArray[UiNode], cutoff, excludedIdx, excludedOutlineIdx: int): int =
+  result = 0
+  if cutoff <= 0:
+    return
+  var cursor = initDebugTreeCursor(0)
+  while cursor.valid:
+    inc result
+    cursor.advance(nodes, cutoff, excludedIdx, excludedOutlineIdx)
+
+proc applyDebugOutlineToNode(b: var UiBuilder, targetId, panelId: UiNodeId, cutoff: int): UiNodeId =
+  result = noneNodeId()
   if targetId == noneNodeId():
     return
 
@@ -102,12 +132,15 @@ proc applyDebugOutlineToNode(b: var UiBuilder, targetId: UiNodeId, cutoff: int) 
       thickness: 2.0'f32,
     )
     b.withParent(overlayIdx):
+      discard b.pushId(nodeIdValue(panelId))
       b.node("debug-node-outline"):
+        result = b.currentNode.id
         discard b.position(
           targetPos.x - overlayContentPos.x - outlineOutset,
           targetPos.y - overlayContentPos.y - outlineOutset)
         discard b.size(outlineSize.x, outlineSize.y).padding(0).noHover()
         discard b.customRenderCommands(commands)
+      discard b.popId()
 
 type
   UiNodeStorageStats = object
@@ -231,7 +264,25 @@ proc detailColorRow(b: var UiBuilder, labelText: string, textColor, backgroundCo
       discard b.cornerRadius(b.debugPanelSpacing(2, 0)).alignCenter()
   discard b.popId()
 
-proc buildDebugPanelDetails(b: var UiBuilder, inspectedId: UiNodeId) =
+proc buildDebugPanelDetails(b: var UiBuilder, inspectedId: UiNodeId,
+    previous: bool, cutoff: int) =
+  let source = if previous: b.previousFrame.addr else: b.frame.addr
+  let inspectedIdx = b.nodeIndex(inspectedId, usePreviousFrame = previous)
+  let found = inspectedIdx >= 0 and inspectedIdx < cutoff
+  var inspectedNode = default(UiNode)
+  var childCount = 0
+  var textSize = vec2(0)
+  var absolutePos = vec2(0)
+  if found:
+    inspectedNode = source.nodes[inspectedIdx]
+    for child in b.children(inspectedIdx, source):
+      if child < cutoff:
+        inc childCount
+    if inspectedNode.textIndex > 0 and int(inspectedNode.textIndex) <= source.texts.len:
+      textSize = source.texts[int(inspectedNode.textIndex) - 1].measuredTextSizeCache
+    absolutePos = if previous: b.absoluteNodePosPrev(inspectedId, inspectedIdx)
+      else: b.absoluteNodePos(inspectedIdx)
+
   b.layoutVertical("debug-panel-details"):
     discard b.fillX().fitY()
     discard b.padding(b.debugPanelSpacing(6, 1)).gap(b.debugPanelSpacing(2, 0))
@@ -244,13 +295,12 @@ proc buildDebugPanelDetails(b: var UiBuilder, inspectedId: UiNodeId) =
 
     b.node("debug-panel-details-title"):
       discard b.fitX().fitY()
-      discard b.text("Hovered Node")
+      discard b.text("Selected Node")
       discard b.textColor(b.themeTextStyle(UiStyleIndexHeadingText)[].textColor)
 
-    let inspectedIdx = b.previousNodeIndex(inspectedId)
-    if inspectedIdx >= 0 and inspectedIdx < b.previousFrame.nodes.len:
-      let n = b.previousFrame.nodes[inspectedIdx].addr
-      var debugName = n[].nodeDebugName()
+    if found:
+      let n = inspectedNode.addr
+      var debugName = inspectedNode.nodeDebugName()
       when defined(nuiDebug):
         debugName.add " " & "postProcessCounter: " & $n.postProcessCounter
       detailRow(
@@ -259,7 +309,7 @@ proc buildDebugPanelDetails(b: var UiBuilder, inspectedId: UiNodeId) =
         "idx=" & $inspectedIdx &
         " id=" & $nodeIdValue(n.id) &
         " parent=" & $n.parent &
-        " children=" & $b.childCount(inspectedIdx) &
+        " children=" & $childCount &
         " " & debugName,
       )
 
@@ -277,20 +327,20 @@ proc buildDebugPanelDetails(b: var UiBuilder, inspectedId: UiNodeId) =
 
       var parentIsFlex = false
       var parentIsGrid = false
-      if n.parent >= 0 and n.parent < b.previousFrame.nodes.len:
-        let parent = b.previousFrame.nodes[n.parent]
+      if n.parent >= 0 and n.parent < cutoff:
+        let parent = source.nodes[n.parent]
         parentIsFlex = isFlexLayout(parent.flags)
         parentIsGrid = isGridLayout(parent.flags)
 
       var hasFlexData = false
       var flexData = defaultFlex()
-      if n.customChildLayoutIndex > 0 and int(n.customChildLayoutIndex) <= b.previousFrame.customLayouts.len:
-        let childLayout = b.previousFrame.customLayouts[int(n.customChildLayoutIndex) - 1]
+      if n.customChildLayoutIndex > 0 and int(n.customChildLayoutIndex) <= source.customLayouts.len:
+        let childLayout = source.customLayouts[int(n.customChildLayoutIndex) - 1]
         if childLayout.userData != 0 and parentIsFlex:
           flexData = cast[ptr UiNodeFlex](childLayout.userData)[]
           hasFlexData = true
-      if not hasFlexData and n.customLayoutIndex > 0 and int(n.customLayoutIndex) <= b.previousFrame.customLayouts.len:
-        let parentLayout = b.previousFrame.customLayouts[int(n.customLayoutIndex) - 1]
+      if not hasFlexData and n.customLayoutIndex > 0 and int(n.customLayoutIndex) <= source.customLayouts.len:
+        let parentLayout = source.customLayouts[int(n.customLayoutIndex) - 1]
         if parentLayout.userData != 0 and isFlexLayout(n.flags):
           flexData = cast[ptr UiNodeFlex](parentLayout.userData)[]
           hasFlexData = true
@@ -306,8 +356,8 @@ proc buildDebugPanelDetails(b: var UiBuilder, inspectedId: UiNodeId) =
           " self=" & $flexData.alignSelf,
         )
 
-      if n.customLayoutIndex > 0 and int(n.customLayoutIndex) <= b.previousFrame.customLayouts.len and isGridLayout(n.flags):
-        let parentLayout = b.previousFrame.customLayouts[int(n.customLayoutIndex) - 1]
+      if n.customLayoutIndex > 0 and int(n.customLayoutIndex) <= source.customLayouts.len and isGridLayout(n.flags):
+        let parentLayout = source.customLayouts[int(n.customLayoutIndex) - 1]
         var gridParentData = defaultGridParent()
         if parentLayout.userData != 0:
           gridParentData = cast[ptr UiNodeGridParent](parentLayout.userData)[]
@@ -320,8 +370,8 @@ proc buildDebugPanelDetails(b: var UiBuilder, inspectedId: UiNodeId) =
           " tracks=" & fmtGridTracks(gridParentData.columns) & "|" & fmtGridTracks(gridParentData.rows),
         )
 
-      if n.customChildLayoutIndex > 0 and int(n.customChildLayoutIndex) <= b.previousFrame.customLayouts.len and parentIsGrid:
-        let childLayout = b.previousFrame.customLayouts[int(n.customChildLayoutIndex) - 1]
+      if n.customChildLayoutIndex > 0 and int(n.customChildLayoutIndex) <= source.customLayouts.len and parentIsGrid:
+        let childLayout = source.customLayouts[int(n.customChildLayoutIndex) - 1]
         var gridChildData = defaultGridChild()
         if childLayout.userData != 0:
           gridChildData = cast[ptr UiNodeGridChild](childLayout.userData)[]
@@ -333,8 +383,6 @@ proc buildDebugPanelDetails(b: var UiBuilder, inspectedId: UiNodeId) =
           " self=" & $gridChildData.justifySelf & "/" & $gridChildData.alignSelf,
         )
 
-      let textSize = b.cachedMeasuredTextSize(n)
-      let absolutePos = b.absoluteNodePosPrev(n.id, inspectedIdx)
       detailRow(
         b,
         "pos/size/content",
@@ -348,11 +396,11 @@ proc buildDebugPanelDetails(b: var UiBuilder, inspectedId: UiNodeId) =
         "abs",
         " (" & formatFloat(absolutePos.x.float64, ffDecimal, 20) & ", " & formatFloat(absolutePos.y.float64, ffDecimal, 20) & ")"
       )
-      if n.styleIndex > 0 and (int(n.styleIndex) - 1) < b.previousFrame.styles.len:
-        let style = b.previousFrame.styles[int(n.styleIndex) - 1]
+      if n.styleIndex > 0 and (int(n.styleIndex) - 1) < source.styles.len:
+        let style = source.styles[int(n.styleIndex) - 1]
         let gapValue =
-          if n.gapIndex > 0 and int(n.gapIndex) <= b.previousFrame.gaps.len:
-            b.previousFrame.gaps[int(n.gapIndex) - 1]
+          if n.gapIndex > 0 and int(n.gapIndex) <= source.gaps.len:
+            source.gaps[int(n.gapIndex) - 1]
           else:
             0.0'f32
         detailRow(b, "style", fmtStyleFloatProps(style, gapValue))
@@ -376,10 +424,12 @@ proc buildDebugPanelDetails(b: var UiBuilder, inspectedId: UiNodeId) =
     else:
       b.node("debug-panel-details-empty"):
         discard b.fitX().fitY()
-        discard b.text("No hovered node")
+        discard b.text("No selected node")
         discard b.textColor(b.themeTextStyle(UiStyleIndexMutedText)[].textColor)
 
-proc buildDebugPanelStats(b: var UiBuilder, inspectedId: UiNodeId, currentNodeStats, previousNodeStats: UiNodeStorageStats,
+proc buildDebugPanelStats(b: var UiBuilder, inspectedId: UiNodeId,
+    pickingMode, previousTree, includePanel: var bool,
+    currentNodeStats, previousNodeStats: UiNodeStorageStats,
     previousCommandCount, previousCommandBytes, frameArenaUsed, frameArenaCapacity,
     frameArenaBuckets, previousFrameArenaUsed, previousFrameArenaCapacity,
     previousFrameArenaBuckets, activeAnimationCount, activeAnimatedFieldCount: int) =
@@ -419,6 +469,15 @@ proc buildDebugPanelStats(b: var UiBuilder, inspectedId: UiNodeId, currentNodeSt
           discard b.setTraceMode(TraceNodeId, inspectedId)
         else:
           discard
+
+      discard b.checkbox("Pick nodes", pickingMode)
+
+    b.layoutHorizontal("debug-panel-tree-toggles"):
+      discard b.fillX().fitY().gap(b.debugPanelSpacing(6, 1))
+      discard b.checkbox("Previous frame", previousTree)
+      var excludePanel = not includePanel
+      discard b.checkbox("Exclude debug panel", excludePanel)
+      includePanel = not excludePanel
 
     b.node("debug-panel-stats-nodes"):
       discard b.fitX().fitY()
@@ -530,10 +589,17 @@ type
     cursor: DebugTreeCursor
     lastRenderedIndex: int
     cutoff: int
+    excludedIdx: int
+    excludedOutlineIdx: int
+    previous: bool
+    includePanel: bool
 
   DebugPanel* = object
-    rowHoverTarget: UiNodeId
-    rowHoverFromTree: bool
+    selectedNodeId: UiNodeId
+    pickingMode: bool
+    previousTree: bool
+    includePanel: bool
+    outlineId: UiNodeId
     treeListData: DebugTreeListData
     treeListStorage: UiDynamicVirtualListStorage
 
@@ -544,17 +610,18 @@ proc buildDebugListEntry(b: var UiBuilder, itemIndex: int, userData: int) {.nimc
   discard b.fitY()
   let panel = cast[ptr DebugPanel](userData)
   let data = panel.treeListData.addr
-  if data.lastRenderedIndex < 0:
+  let source = if data.previous: b.previousFrame.addr else: b.frame.addr
+  if itemIndex != data.lastRenderedIndex + 1 or data.lastRenderedIndex < 0:
     data.cursor = initDebugTreeCursor(0)
-    data.cursor.skipToN(b.nodes, data.cutoff, itemIndex)
+    data.cursor.skipToN(source.nodes, data.cutoff, itemIndex, data.excludedIdx, data.excludedOutlineIdx)
   else:
-    data.cursor.advance(b.nodes, data.cutoff)
+    data.cursor.advance(source.nodes, data.cutoff, data.excludedIdx, data.excludedOutlineIdx)
   data.lastRenderedIndex = itemIndex
   if not data.cursor.valid:
     return
   let nodeIdx = data.cursor.nodeIdx
   let depth = data.cursor.depth
-  let n = b.nodes[nodeIdx].addr
+  let n = source.nodes[nodeIdx].addr
 
   let rowNodeId = b.currentNode.id
   let prevRowIdx = b.previousNodeIndex(rowNodeId, indexHint = b.stack[^1])
@@ -562,9 +629,8 @@ proc buildDebugListEntry(b: var UiBuilder, itemIndex: int, userData: int) {.nimc
   let prevTargetIdx = b.previousNodeIndex(n.id, indexHint = nodeIdx)
   let targetIsHovered = prevTargetIdx >= 0 and b.previousOutput.hoveredIndex == prevTargetIdx
 
-  if rowIsHovered and ModAlt in b.frameCtx.input.modsDown:
-    panel.rowHoverTarget = n.id
-    panel.rowHoverFromTree = true
+  if b.wasClicked(includeChildren = true):
+    panel.selectedNodeId = n.id
 
   if rowIsHovered or targetIsHovered:
     discard b.fillBackground().backgroundColor(accentVariation(b.themeStyle(UiStyleIndexAccent)[].fillColor, 0.0'f32, 0.6'f32))
@@ -573,7 +639,7 @@ proc buildDebugListEntry(b: var UiBuilder, itemIndex: int, userData: int) {.nimc
     let oddBg  = b.themeStyle(UiStyleIndexRowAlt)[].fillColor
     discard b.fillBackground().backgroundColor(if itemIndex mod 2 == 0: evenBg else: oddBg)
 
-  if panel.rowHoverTarget == n.id:
+  if panel.selectedNodeId == n.id:
     let targetColor = accentVariation(b.themeStyle(UiStyleIndexAccent)[].fillColor, -0.46'f32, 1.0)
     if b.backendType == UiBackendType.Terminal:
       discard b.fillBackground().backgroundColor(targetColor)
@@ -601,11 +667,13 @@ proc buildDebugListEntry(b: var UiBuilder, itemIndex: int, userData: int) {.nimc
 proc debugPanel*(b: var UiBuilder, debugPanel: var DebugPanel): var UiBuilder {.discardable.} =
   b.flushDeferredNodes()
   prof("debugPanel")
-  # Set rowHoverTarget to hovered node if we're hovering something not part of the debug ui
+  # Only pick nodes built before the debug panel, not the panel itself.
   let currentHoveredIndex = b.currentNodeIndex(b.previousOutput.hoveredId)
-  if currentHoveredIndex != -1 and ModAlt in b.frameCtx.input.modsDown:
-    debugPanel.rowHoverTarget = b.previousOutput.hoveredId
-    debugPanel.rowHoverFromTree = false
+  let pickedHoveredNode = debugPanel.pickingMode and currentHoveredIndex >= 0
+  if pickedHoveredNode:
+    debugPanel.selectedNodeId = b.previousOutput.hoveredId
+  if debugPanel.pickingMode and KeyEscape in b.frameCtx.input.keysPressed:
+    debugPanel.pickingMode = false
 
   var f = b.defaultText.fontSize
   b.defaultText.fontSize = 13
@@ -625,9 +693,23 @@ proc debugPanel*(b: var UiBuilder, debugPanel: var DebugPanel): var UiBuilder {.
   for i in 0 ..< b.animations.len:
     activeAnimatedFieldCount += b.animations[i].fields.len
 
-  let inspectedId = debugPanel.rowHoverTarget
+  let inspectedId = debugPanel.selectedNodeId
+  let previousTree = debugPanel.previousTree
+  let includePanel = debugPanel.includePanel
+  let source = if previousTree: b.previousFrame.addr else: b.frame.addr
+  let treeCutoff = if previousTree: source.nodes.len else: cutoff
+  var panelId = noneNodeId()
 
   b.layoutVerticalReverse("debug-panel"):
+    panelId = b.currentNode.id
+    let excludedIdx = if previousTree and not includePanel:
+      b.previousNodeIndex(panelId)
+    else:
+      -1
+    let excludedOutlineIdx = if previousTree and not includePanel:
+      b.previousNodeIndex(debugPanel.outlineId)
+    else:
+      -1
     discard b.deferPostProcess()
     discard b.fillX()
     discard b.fillY()
@@ -635,8 +717,9 @@ proc debugPanel*(b: var UiBuilder, debugPanel: var DebugPanel): var UiBuilder {.
     discard b.fillBackground()
     discard b.backgroundColor(b.themeStyle(UiStyleIndexStage)[].fillColor)
 
-    buildDebugPanelDetails(b, inspectedId)
-    buildDebugPanelStats(b, inspectedId, currentNodeStats, previousNodeStats, previousCommandCount,
+    buildDebugPanelDetails(b, inspectedId, previousTree, treeCutoff)
+    buildDebugPanelStats(b, inspectedId, debugPanel.pickingMode, debugPanel.previousTree,
+      debugPanel.includePanel, currentNodeStats, previousNodeStats, previousCommandCount,
       previousCommandBytes, frameArenaUsed, frameArenaCapacity, frameArenaBuckets,
       previousFrameArenaUsed, previousFrameArenaCapacity, previousFrameArenaBuckets,
       activeAnimationCount, activeAnimatedFieldCount)
@@ -653,27 +736,36 @@ proc debugPanel*(b: var UiBuilder, debugPanel: var DebugPanel): var UiBuilder {.
 
       b.node("vlist-container"):
         discard b.fill()
+        if debugPanel.treeListData.previous != previousTree or
+            debugPanel.treeListData.includePanel != includePanel:
+          let treeListStorage = debugPanel.treeListStorage
+          if treeListStorage != nil:
+            treeListStorage.clearMeasuredHeights()
+            treeListStorage.clearMeasuredWidths()
         debugPanel.treeListData.lastRenderedIndex = -1
-        debugPanel.treeListData.cutoff = cutoff
-        if ModAlt in b.frameCtx.input.modsDown and debugPanel.rowHoverTarget != noneNodeId():
-          let targetNodeIdx = b.currentNodeIndex(debugPanel.rowHoverTarget)
-          if targetNodeIdx >= 0 and targetNodeIdx < cutoff:
-            let targetItemIdx = dfsIndexOf(b.nodes, cutoff, targetNodeIdx)
+        debugPanel.treeListData.cutoff = treeCutoff
+        debugPanel.treeListData.excludedIdx = excludedIdx
+        debugPanel.treeListData.excludedOutlineIdx = excludedOutlineIdx
+        debugPanel.treeListData.previous = previousTree
+        debugPanel.treeListData.includePanel = includePanel
+        let treeCount = debugTreeCount(source.nodes, treeCutoff, excludedIdx, excludedOutlineIdx)
+        if pickedHoveredNode and debugPanel.selectedNodeId != noneNodeId():
+          let targetNodeIdx = b.nodeIndex(debugPanel.selectedNodeId, usePreviousFrame = previousTree)
+          if targetNodeIdx >= 0 and targetNodeIdx < treeCutoff:
+            let targetItemIdx = dfsIndexOf(source.nodes, treeCutoff, targetNodeIdx, excludedIdx, excludedOutlineIdx)
             let treeListStorage = debugPanel.treeListStorage
-            if targetItemIdx >= 0 and not debugPanel.rowHoverFromTree and
-                treeListStorage != nil:
+            if targetItemIdx >= 0 and treeListStorage != nil:
               treeListStorage.centerItem(targetItemIdx)
         let rowHeight = b.themeTextStyle(UiStyleIndexDefaultText).fontSize * b.fontScale + 6
         b.layoutVertical("debug-panel-list-layout"):
           discard b.fill()
           debugPanel.treeListStorage = b.dynamicVirtualList(
-            cutoff,
+            treeCount,
             rowHeight,
             buildDebugListEntry,
             cast[int](debugPanel.addr))
 
-  if debugPanel.rowHoverTarget != noneNodeId():
-    b.applyDebugOutlineToNode(debugPanel.rowHoverTarget, cutoff)
+  debugPanel.outlineId = b.applyDebugOutlineToNode(debugPanel.selectedNodeId, panelId, cutoff)
 
   b.defaultText.fontSize = f
   b
