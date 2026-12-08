@@ -846,6 +846,9 @@ var awColor = rgba(0.40, 0.66, 0.92, 1.0)
 var awDropdown = 0
 var awDropdownOptions = ["Apple", "Banana", "Cherry", "Date"]
 var awText = ""
+var awTextBox = "A multiline text box.\nEdit this text."
+var awWrappedText = "This text wraps as the available width changes. " &
+  "The editor grows to fit its contents."
 var awMenuOpen = false
 
 proc buildAllWidgetsExample*(b: var UiBuilder) =
@@ -933,6 +936,9 @@ proc buildAllWidgetsExample*(b: var UiBuilder) =
         b.node("textfield-host"):
           discard b.fit().gapRelative(4.0'f32 / demoBaseFontSize)
           if b.textField(awText, "Type here...", minWidth = 7 * b.defaultText.fontSize, maxWidth = 20 * b.defaultText.fontSize): discard
+      labelCell("textBox")
+      widgetCell:
+        discard b.textBox(awTextBox, "Enter multiple lines...")
       labelCell("tooltip")
       widgetCell:
         b.node("tooltip-host"):
@@ -978,6 +984,10 @@ proc buildAllWidgetsExample*(b: var UiBuilder) =
                 discard
               do:
                 discard
+
+    b.label("Wrapped textBox (fills width, fits height)")
+    discard b.textBox(awWrappedText, "Enter text...",
+      flags = {TextBoxWrap, TextBoxFillX, TextBoxFitY})
 
 # ---------------------------------------------------------------------------
 # Type 5 — complex widgets (fixed, dynamic and anchored virtual lists)

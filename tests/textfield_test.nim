@@ -1,6 +1,7 @@
 import std/math
 import nuigi, nuigi/core/vecmath
 import nuigi/widgets/textfield
+import nuigi/widgets
 
 include nuigi/util/compat2
 
@@ -344,6 +345,357 @@ proc testFractionalWidthDoesNotScroll() =
   require(state.scrollOffsetX == 0.0'f32,
     "text that fits the field exactly should not scroll to reserve cursor width")
 
+proc testTextBoxEditing() =
+  var b = newBuilder(fixedMeasureText)
+  b.readClipboardFn = readTestClipboard
+  b.writeClipboardFn = writeTestClipboard
+  var text = "abc\né👩‍💻\nxyz"
+  let state = TextBoxStorage(cursorPos: 3)
+  discard b.beginUiFrame(200, 120)
+  discard b.textBox(text, "Box", state, width = 60, height = 40)
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyTab}))
+  discard b.textBox(text, "Box", state, width = 60, height = 40)
+  b.endUiFrame(buildRenderCommands = false)
+
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyEnter}))
+  require(b.textBox(text, "Box", state, width = 60, height = 40),
+    "Enter should report a change")
+  require(text == "abc\n\né👩‍💻\nxyz" and state.cursorPos == 4,
+    "Enter should insert a newline without submitting")
+  b.endUiFrame(buildRenderCommands = false)
+
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyDown}))
+  discard b.textBox(text, "Box", state, width = 60, height = 40)
+  require(state.cursorPos == 5, "Down should move to the next line")
+  b.endUiFrame(buildRenderCommands = false)
+
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyRight}, modsDown: {ModShift}))
+  discard b.textBox(text, "Box", state, width = 60, height = 40)
+  require(state.selectionActive and state.cursorPos == 7,
+    "Shift+Right should select a complete UTF-8 grapheme")
+  b.endUiFrame(buildRenderCommands = false)
+
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(textInput: "Q\r\nR"))
+  require(b.textBox(text, "Box", state, width = 60, height = 40),
+    "replacement should report a change")
+  require(text == "abc\n\nQ\nR👩‍💻\nxyz",
+    "replacement should preserve line breaks and normalize CRLF")
+  b.endUiFrame(buildRenderCommands = false)
+
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyA, KeyC}, modsDown: {ModControl}))
+  discard b.textBox(text, "Box", state, width = 60, height = 40)
+  require(testClipboardContents() == text, "copy should preserve multiline selections")
+  b.endUiFrame(buildRenderCommands = false)
+
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyV}, modsDown: {ModControl}))
+  discard b.textBox(text, "Box", state, width = 60, height = 40)
+  require(text == testClipboardContents(), "paste should preserve multiline clipboard content")
+  b.endUiFrame(buildRenderCommands = false)
+
+proc testTextBoxNavigationAndViewport() =
+  var b = newBuilder(fixedMeasureText)
+  var text = "abcdef\nx\nabcdef\n"
+  let state = TextBoxStorage(cursorPos: 5)
+  discard b.beginUiFrame(200, 120)
+  discard b.textBox(text, "Box", state, width = 35, height = 40)
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyTab}))
+  discard b.textBox(text, "Box", state, width = 35, height = 40)
+  b.endUiFrame(buildRenderCommands = false)
+  require(state.scrollOffsetX > 0, "long lines should scroll to reveal the cursor")
+
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyDown}))
+  discard b.textBox(text, "Box", state, width = 35, height = 40)
+  require(state.cursorPos == 8, "Down should clamp to the end of a short line")
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyDown}))
+  discard b.textBox(text, "Box", state, width = 35, height = 40)
+  require(state.cursorPos == 14, "vertical navigation should retain the preferred column")
+  b.endUiFrame(buildRenderCommands = false)
+  require(state.scrollOffsetY > 0 and b.textInputRequest.active,
+    "viewport and IME request should follow the cursor to lower lines")
+
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyEnd}))
+  discard b.textBox(text, "Box", state, width = 35, height = 40)
+  require(state.cursorPos == 15, "End should move to the end of the current line")
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyEnd}, modsDown: {ModControl}))
+  discard b.textBox(text, "Box", state, width = 35, height = 40)
+  require(state.cursorPos == text.len, "Ctrl+End should move to the document end")
+  b.endUiFrame(buildRenderCommands = false)
+
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyBackspace}))
+  discard b.textBox(text, "Box", state, width = 35, height = 40)
+  require(text == "abcdef\nx\nabcdef", "Backspace should join lines")
+  b.endUiFrame(buildRenderCommands = false)
+
+proc testTextBoxMouseAndWheel() =
+  var b = newBuilder(fixedMeasureText)
+  var text = "abc\ndef\nghi\njkl\nmno"
+  let state = TextBoxStorage()
+  discard b.beginUiFrame(200, 120)
+  discard b.textBox(text, "Box", state, width = 60, height = 40)
+  b.endUiFrame(buildRenderCommands = false)
+  let fieldIndex = b.textFieldIndex()
+  let origin = b.absoluteNodePos(fieldIndex)
+  let padding = b.nodeStyle(fieldIndex)
+
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(
+    mouse: origin + vec2(padding.paddingX + 11, padding.paddingY + 25),
+    mouseDown: {MouseLeft}, mousePressed: {MouseLeft}))
+  discard b.textBox(text, "Box", state, width = 60, height = 40)
+  require(state.cursorPos == 5, "mouse click should place the cursor on the second line")
+  b.endUiFrame(buildRenderCommands = false)
+
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(
+    mouse: origin + vec2(padding.paddingX + 21, padding.paddingY + 5), mouseDown: {MouseLeft}))
+  discard b.textBox(text, "Box", state, width = 60, height = 40)
+  require(state.selectionActive and state.selectionAnchor == 5 and state.cursorPos == 2,
+    "drag should select across lines")
+  b.endUiFrame(buildRenderCommands = false)
+  var selectionRows = 0
+  for node in b.frame.nodes:
+    if node.styleIndex == UiStyleIndexAccent.uint16 and node.size.y == 20.0'f32:
+      require(node.size.x > 0, "selection should have visible width")
+      inc selectionRows
+  require(selectionRows == 2, "multiline selection should draw one highlight per line")
+
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(
+    mouse: origin + vec2(padding.paddingX + 21, padding.paddingY + 5), wheel: vec2(0, -1)))
+  discard b.textBox(text, "Box", state, width = 60, height = 40)
+  b.endUiFrame(buildRenderCommands = false)
+  require(state.scrollOffsetY > 0, "wheel should scroll without moving the caret")
+  let offset = state.scrollOffsetY
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(
+    mouse: origin + vec2(padding.paddingX + 21, padding.paddingY + 5)))
+  discard b.textBox(text, "Box", state, width = 60, height = 40)
+  b.endUiFrame(buildRenderCommands = false)
+  require(state.scrollOffsetY == offset, "manual scroll should persist in later frames")
+
+proc testTextBoxExistingCrLf() =
+  var b = newBuilder(fixedMeasureText)
+  var text = "a\r\nb"
+  let state = TextBoxStorage(cursorPos: 3)
+  discard b.beginUiFrame(200, 120)
+  discard b.textBox(text, "Box", state)
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyTab}))
+  discard b.textBox(text, "Box", state)
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyLeft}))
+  discard b.textBox(text, "Box", state)
+  require(state.cursorPos == 1, "Left should cross a CRLF as one line break")
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyDelete}))
+  discard b.textBox(text, "Box", state)
+  require(text == "ab", "Delete should remove both bytes of a CRLF")
+  b.endUiFrame(buildRenderCommands = false)
+
+proc buildFittingTextBox(b: var UiBuilder, text: var string, width: float32,
+    state: TextBoxStorage) =
+  discard b.beginUiFrame(300, 300)
+  b.node("host"):
+    discard b.size(width, 250).layout(LayoutVertical)
+    discard b.textBox(text, "Box", state, flags = {TextBoxWrap, TextBoxFillX, TextBoxFitY})
+    b.node("after"):
+      discard b.size(10, 10)
+  b.endUiFrame(buildRenderCommands = false)
+
+proc testTextBoxWrapFitLayout() =
+  var b = newBuilder(fixedMeasureText)
+  for styleIndex in low(UiStyleIndex) .. high(UiStyleIndex):
+    b.themeStyle(styleIndex).paddingX = 0
+    b.themeStyle(styleIndex).paddingY = 0
+  var text = "abcdefghij"
+  let state = TextBoxStorage()
+  b.buildFittingTextBox(text, 40, state)
+  var viewport = b.textContainerIndex()
+  var field = b.textFieldIndex()
+  require(b.nodes[viewport].size.x == 40 and b.nodes[viewport].size.y == 60 and
+      b.nodes[field].size.x == 40 and b.nodes[field].size.y == 60,
+    "wrapped textbox should fill width and fit three visual rows in the first frame")
+  let sibling = field + 2
+  require(b.nodes[sibling].pos.y == 60, "following sibling should be laid out after the fitted textbox")
+  b.buildFittingTextBox(text, 30, state)
+  viewport = b.textContainerIndex()
+  field = b.textFieldIndex()
+  require(b.nodes[viewport].size.x == 30 and b.nodes[field].size.y == 80 and
+      b.nodes[field + 2].pos.y == 80,
+    "narrowing should rewrap, grow and reposition siblings in the same frame")
+  b.buildFittingTextBox(text, 100, state)
+  field = b.textFieldIndex()
+  require(b.nodes[field].size.x == 100 and b.nodes[field].size.y == 20 and
+      b.nodes[field + 2].pos.y == 20,
+    "widening should shrink the textbox and reposition siblings in the same frame")
+  text = "a\n\nb"
+  b.buildFittingTextBox(text, 100, state)
+  field = b.textFieldIndex()
+  require(b.nodes[field].size.y == 60, "empty explicit lines should contribute to fitted height")
+  text = "ab cd ef"
+  b.buildFittingTextBox(text, 50, state)
+  var renderedLines: seq[string] = @[]
+  for i in 0 ..< b.nodes.len:
+    if b.nodes[i].textIndex > 0:
+      renderedLines.add(b.nodeText(i).text.value)
+  require(renderedLines == @["ab ", "cd ef"], "wrap should prefer word boundaries without losing spaces")
+  text = "👩‍💻x"
+  b.buildFittingTextBox(text, 20, state)
+  renderedLines = @[]
+  for i in 0 ..< b.nodes.len:
+    if b.nodes[i].textIndex > 0:
+      renderedLines.add(b.nodeText(i).text.value)
+  require(renderedLines == @["👩‍💻", "x"], "wrapping should never split a grapheme")
+  text = ""
+  b.buildFittingTextBox(text, 20, state)
+  field = b.textFieldIndex()
+  require(b.nodes[field].size.y == 40, "a wrapped hint should contribute its visual height")
+
+proc testTextBoxFitNestedLayout() =
+  var b = newBuilder(fixedMeasureText)
+  for styleIndex in low(UiStyleIndex) .. high(UiStyleIndex):
+    b.themeStyle(styleIndex).paddingX = 0
+    b.themeStyle(styleIndex).paddingY = 0
+  var text = "abcdef"
+  discard b.beginUiFrame(300, 300)
+  b.node("host"):
+    discard b.size(30, 200).layout(LayoutVertical)
+    b.node("fit-parent"):
+      discard b.fillX().fitY().layout(LayoutVertical)
+      discard b.textBox(text, "Box", flags = {TextBoxWrap, TextBoxFillX, TextBoxFitY})
+      b.node("inner-sibling"):
+        discard b.size(10, 10)
+    b.node("outer-sibling"):
+      discard b.size(10, 10)
+  b.endUiFrame(buildRenderCommands = false)
+  let field = b.textFieldIndex()
+  let fitParent = int(b.nodes[field].parent)
+  require(b.nodes[fitParent].size.y == 50 and b.nodes[field + 2].pos.y == 40 and
+      b.nodes[field + 3].pos.y == 50,
+    "fitted height should propagate through ancestors and reposition both siblings")
+
+proc testTerminalWrappedTextBox() =
+  var b = newBuilder(fixedTerminalMeasureText, backendType = UiBackendType.Terminal)
+  for styleIndex in low(UiStyleIndex) .. high(UiStyleIndex):
+    b.themeStyle(styleIndex).paddingX = 0
+    b.themeStyle(styleIndex).paddingY = 0
+  for styleIndex in low(UiTextStyleIndex) .. high(UiTextStyleIndex):
+    b.themeTextStyle(styleIndex).fontSize = 1
+  var text = "abcdefghi"
+  let state = TextBoxStorage()
+  b.buildFittingTextBox(text, 6, state)
+  let viewport = b.textContainerIndex()
+  require(b.nodes[viewport].size.x == 6 and b.nodes[viewport].size.y == 2,
+    "terminal wrapping should fit two cell rows")
+
+proc testWrappedTextBoxInTable() =
+  var b = newBuilder(fixedMeasureText)
+  for styleIndex in low(UiStyleIndex) .. high(UiStyleIndex):
+    b.themeStyle(styleIndex).paddingX = 0
+    b.themeStyle(styleIndex).paddingY = 0
+  var text = "abcdefgh"
+  discard b.beginUiFrame(300, 300)
+  b.node("host"):
+    discard b.size(70, 200).layout(LayoutVertical)
+    b.tableLayout([tableColumnFixed(20), tableColumnFill()], 0, 0):
+      discard b.fillX().fitY()
+      b.node:
+        discard b.size(20, 10)
+      b.node:
+        discard b.fillX().fitY()
+        discard b.textBox(text, "Box", flags = {TextBoxWrap, TextBoxFillX, TextBoxFitY})
+      b.node:
+        discard b.size(20, 10)
+      b.node:
+        discard b.size(10, 10)
+  b.endUiFrame(buildRenderCommands = false)
+  let viewport = b.textContainerIndex()
+  let field = b.textFieldIndex()
+  require(b.nodes[viewport].size.x == 50 and b.nodes[field].size.y == 40,
+    "wrapping should use the table cell's resolved fill width")
+  require(b.nodes[field + 2].pos.y == 40,
+    "table rows should follow the fitted textbox in the first frame")
+
+proc testWrappedTextBoxInScrollBox() =
+  for fit in [false, true]:
+    var b = newBuilder(fixedMeasureText)
+    for styleIndex in low(UiStyleIndex) .. high(UiStyleIndex):
+      b.themeStyle(styleIndex).paddingX = 0
+      b.themeStyle(styleIndex).paddingY = 0
+    var text = "abcdefgh"
+    let flags = if fit: {TextBoxWrap, TextBoxFillX, TextBoxFitY} else: {TextBoxWrap, TextBoxFillX}
+    discard b.beginUiFrame(300, 300)
+    b.node("host"):
+      discard b.size(40, 100)
+      b.scrollBox:
+        discard b.sizeToParentX().fitY()
+        b.layoutVertical:
+          discard b.fillX().fitY()
+          discard b.textBox(text, "Box", height = 60, flags = flags)
+          b.node:
+            discard b.size(10, 10)
+    b.endUiFrame(buildRenderCommands = false)
+    # The first mask is the scroll box, so find the text box via its semantic role.
+    var field = -1
+    for i in 0 ..< b.nodes.len:
+      let sem = b.nodeSemantics(i)
+      if sem != nil and sem.role == SemanticMultilineTextInput:
+        field = i
+    let expectedHeight = if fit: 40.0'f32 else: 60.0'f32
+    require(field >= 0 and b.nodes[field].size.x == 40 and
+        b.nodes[field].size.y == expectedHeight and b.nodes[field + 2].pos.y == expectedHeight,
+      "wrapping should resolve fill width and propagate height through a scroll box")
+    var textRows = 0
+    for i in 0 ..< b.nodes.len:
+      if b.nodes[i].textIndex > 0:
+        inc textRows
+    require(textRows == 2, "scroll-box wrapping should use the first frame's resolved width")
+
+proc testTextBoxWrapNavigation() =
+  var b = newBuilder(fixedMeasureText)
+  var text = "abcdefgh"
+  let state = TextBoxStorage()
+  discard b.beginUiFrame(200, 120)
+  discard b.textBox(text, "Box", state, width = 30, height = 60, flags = {TextBoxWrap})
+  b.endUiFrame(buildRenderCommands = false)
+  let field = b.textFieldIndex()
+  let origin = b.absoluteNodePos(field)
+  let style = b.nodeStyle(field)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(
+    mouse: origin + vec2(style.paddingX + 11, style.paddingY + 25),
+    mouseDown: {MouseLeft}, mousePressed: {MouseLeft}))
+  discard b.textBox(text, "Box", state, width = 30, height = 60, flags = {TextBoxWrap})
+  require(state.cursorPos == 4, "clicking a wrapped row should place the cursor there")
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyEnd}))
+  discard b.textBox(text, "Box", state, width = 30, height = 60, flags = {TextBoxWrap})
+  require(state.cursorPos == 6, "End should move to the end of the visual row")
+  b.endUiFrame(buildRenderCommands = false)
+  let cursor = b.textCursorIndex()
+  require(cursor >= 0 and b.nodes[cursor].pos.y == 20 and state.scrollOffsetX == 0 and
+      b.nodes[cursor].pos.x + b.nodes[cursor].size.x <= 30,
+    "caret at a wrap boundary should remain on the previous visual row after End")
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyRight}))
+  discard b.textBox(text, "Box", state, width = 30, height = 60, flags = {TextBoxWrap})
+  require(state.cursorPos == 6, "Right should move across a soft break without skipping text")
+  b.endUiFrame(buildRenderCommands = false)
+  require(b.nodes[b.textCursorIndex()].pos.y == 40, "Right should put the caret on the next visual row")
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyLeft}))
+  discard b.textBox(text, "Box", state, width = 30, height = 60, flags = {TextBoxWrap})
+  require(state.cursorPos == 6, "Left should move back across a soft break without skipping text")
+  b.endUiFrame(buildRenderCommands = false)
+  require(b.nodes[b.textCursorIndex()].pos.y == 20, "Left should restore the previous visual row")
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyDown}))
+  discard b.textBox(text, "Box", state, width = 30, height = 60, flags = {TextBoxWrap})
+  require(state.cursorPos == 8, "Down should navigate to the next visual row")
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyUp}, modsDown: {ModShift}))
+  discard b.textBox(text, "Box", state, width = 30, height = 60, flags = {TextBoxWrap})
+  require(state.cursorPos == 6 and state.selectionActive and state.selectionAnchor == 8,
+    "Shift+Up should select across wrapped rows")
+  b.endUiFrame(buildRenderCommands = false)
+  require(text == "abcdefgh", "wrapping must not alter stored text")
+
 proc runTests() =
   testTerminalTextFieldIsOneRowHigh()
   testTextFieldKeyboardFocus()
@@ -355,6 +707,16 @@ proc runTests() =
   testHorizontalScrollAndTextInputRequest()
   testMinimumWidth()
   testFractionalWidthDoesNotScroll()
+  testTextBoxEditing()
+  testTextBoxNavigationAndViewport()
+  testTextBoxMouseAndWheel()
+  testTextBoxExistingCrLf()
+  testTextBoxWrapFitLayout()
+  testTextBoxFitNestedLayout()
+  testTerminalWrappedTextBox()
+  testWrappedTextBoxInTable()
+  testWrappedTextBoxInScrollBox()
+  testTextBoxWrapNavigation()
 
 when isMainModule:
   runTests()
