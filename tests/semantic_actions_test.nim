@@ -172,6 +172,25 @@ when not defined(nuiNoSemantics):
     require(not controls.sliderChanged and not controls.dragChanged,
       "numeric batches returning to the original value do not report changes")
 
+  proc testTextBoxSemantics() =
+    var b = newBuilder(fixedMeasureText)
+    var text = "old"
+    let state = TextBoxStorage()
+    discard b.beginUiFrame(400, 300)
+    discard b.textBox(text, "Multiline", state)
+    b.endUiFrame(buildRenderCommands = false)
+    let target = b.nodes[b.roleIndex(SemanticMultilineTextInput)].id
+    b.enqueueSemanticRequest(UiSemanticRequest(target: target,
+      action: SemanticSetTextValue, textValue: "one\r\ntwo"))
+    discard b.beginUiFrame(400, 300)
+    require(b.textBox(text, "Multiline", state) == TextBoxResult.TextChanged,
+      "multiline semantic replacement reports a change")
+    b.endUiFrame(buildRenderCommands = false)
+    require(text == "one\ntwo" and state.cursorPos == text.len,
+      "multiline semantic replacement preserves lines and moves the caret")
+    require(b.nodeSemantics(b.roleIndex(SemanticMultilineTextInput)).valueText.value == text,
+      "multiline semantic value reflects the replacement")
+
   proc testDropdown() =
     var b = newBuilder(fixedMeasureText)
     var controls = Controls(textState: TextFieldStorage(), text: "")
@@ -410,6 +429,7 @@ when not defined(nuiNoSemantics):
   testRequests()
   testFocusAndExpiry()
   testBasicWidgets()
+  testTextBoxSemantics()
   testDropdown()
   testHeaderAndTabs()
   testWindowCollapse()

@@ -49,6 +49,12 @@ type TextBoxStorage* = TextFieldStorage
 type TextBoxFlag* = enum
   TextBoxWrap, TextBoxFillX, TextBoxFitY
 
+type
+  TextBoxEnterBehavior* {.pure.} = enum
+    InsertNewline, Submit
+  TextBoxResult* {.pure.} = enum
+    NoChange, TextChanged, Submitted, Cancelled
+
 proc getOrCreateTextFieldStorage*(b: var UiBuilder, node: ptr UiNode): TextFieldStorage =
   let existing = nodeStorageGet(b, node)
   if existing != nil:
@@ -698,12 +704,18 @@ proc textBoxDeferred(b: var UiBuilder, nodeIdx: int, rawData: int) {.nimcall.} =
 
 proc textBox*(b: var UiBuilder, text: var string, hint: string = "",
     state: TextBoxStorage = nil, width = 0.0'f32, height = 0.0'f32,
-    labelledBy = UiNodeId(0), flags: set[TextBoxFlag] = {}): bool =
-  ## Multiline plain-text editor. Returns true when the text changes.
+    labelledBy = UiNodeId(0), flags: set[TextBoxFlag] = {},
+    enterBehavior = TextBoxEnterBehavior.InsertNewline,
+    ctrlEnterBehavior = TextBoxEnterBehavior.InsertNewline,
+    shiftEnterBehavior = TextBoxEnterBehavior.InsertNewline): TextBoxResult =
+  ## Multiline plain-text editor. Submit/cancel take precedence over text changes.
+  ## Submission and cancellation clear focus but do not revert text.
+  ## Control/Super takes precedence over Shift when both modifiers are held.
   ## Width and height specify the content viewport; zero uses font-relative defaults.
   ## TextBoxWrap wraps visual lines, TextBoxFillX fills the parent width, and
   ## TextBoxFitY fits the viewport height to its visual lines.
   var changed = false
+  var outcome = TextBoxResult.NoChange
   discard b.pushId(hint)
   b.node("textbox"):
     let nodeId = b.currentNode.id
@@ -873,18 +885,35 @@ proc textBox*(b: var UiBuilder, text: var string, hint: string = "",
           let last = if primary: text.nextWordBoundary(storage.cursorPos)
             else: text.nextTextBoxBoundary(storage.cursorPos)
           text.replaceRange(storage.cursorPos, last, "")
+      let enterPressed = KeyEnter in input.keysPressed
+      let enterActive = enterPressed or KeyEnter in input.keysRepeated
+      let enterAction = if primary: ctrlEnterBehavior
+        elif selecting: shiftEnterBehavior else: enterBehavior
       if input.textInput.len > 0:
-        text.insertTextBoxText(storage, input.textInput)
-      if (KeyEnter in input.keysPressed or KeyEnter in input.keysRepeated) and
-          '\n' notin input.textInput and '\r' notin input.textInput:
-        text.insertTextBoxText(storage, "\n")
+        let inserted = if enterActive and enterAction == TextBoxEnterBehavior.Submit:
+          input.textInput.sanitizedSingleLine else: input.textInput
+        if inserted.len > 0:
+          text.insertTextBoxText(storage, inserted)
+      if enterActive:
+        case enterAction
+        of TextBoxEnterBehavior.InsertNewline:
+          if '\n' notin input.textInput and '\r' notin input.textInput:
+            text.insertTextBoxText(storage, "\n")
+        of TextBoxEnterBehavior.Submit:
+          if enterPressed:
+            storage.selectionActive = false
+            storage.draggingSelection = false
+            b.clearFocus()
+            outcome = TextBoxResult.Submitted
       if text != oldText:
         changed = true
         storage.boxHasPreferredX = false
         storage.boxAtLineEnd = false
       if KeyEscape in input.keysPressed:
         storage.selectionActive = false
+        storage.draggingSelection = false
         b.clearFocus()
+        outcome = TextBoxResult.Cancelled
 
     var semanticRequest = default(UiSemanticRequest)
     while b.takeSemanticRequest(nodeId, {SemanticSetTextValue}, semanticRequest):
@@ -914,7 +943,7 @@ proc textBox*(b: var UiBuilder, text: var string, hint: string = "",
     storage.boxWrap = wrap
     storage.boxFitY = TextBoxFitY in flags
     storage.boxFillX = TextBoxFillX in flags
-    storage.boxFocused = focused
+    storage.boxFocused = b.isFocused()
     storage.boxLineHeight = lineHeight
 
     b.node:
@@ -928,4 +957,6 @@ proc textBox*(b: var UiBuilder, text: var string, hint: string = "",
     discard b.deferBuild(textBoxDeferred, cast[int](storage))
     discard b.semanticValueText(text)
   discard b.popId()
-  changed
+  if outcome != TextBoxResult.NoChange: outcome
+  elif changed: TextBoxResult.TextChanged
+  else: TextBoxResult.NoChange

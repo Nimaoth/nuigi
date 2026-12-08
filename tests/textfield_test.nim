@@ -359,7 +359,7 @@ proc testTextBoxEditing() =
   b.endUiFrame(buildRenderCommands = false)
 
   discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyEnter}))
-  require(b.textBox(text, "Box", state, width = 60, height = 40),
+  require(b.textBox(text, "Box", state, width = 60, height = 40) == TextBoxResult.TextChanged,
     "Enter should report a change")
   require(text == "abc\n\né👩‍💻\nxyz" and state.cursorPos == 4,
     "Enter should insert a newline without submitting")
@@ -377,7 +377,7 @@ proc testTextBoxEditing() =
   b.endUiFrame(buildRenderCommands = false)
 
   discard b.beginUiFrame(200, 120, input = UiInputSnapshot(textInput: "Q\r\nR"))
-  require(b.textBox(text, "Box", state, width = 60, height = 40),
+  require(b.textBox(text, "Box", state, width = 60, height = 40) == TextBoxResult.TextChanged,
     "replacement should report a change")
   require(text == "abc\n\nQ\nR👩‍💻\nxyz",
     "replacement should preserve line breaks and normalize CRLF")
@@ -696,6 +696,96 @@ proc testTextBoxWrapNavigation() =
   b.endUiFrame(buildRenderCommands = false)
   require(text == "abcdefgh", "wrapping must not alter stored text")
 
+proc testTextBoxEnterBehaviors() =
+  for variant in 0 .. 4:
+    for action in [TextBoxEnterBehavior.InsertNewline, TextBoxEnterBehavior.Submit]:
+      for payload in ["", "\r\n"]:
+        var b = newBuilder(fixedMeasureText)
+        var text = "abc"
+        let state = TextBoxStorage(cursorPos: 3)
+        let enter = if variant == 0: action else: TextBoxEnterBehavior.InsertNewline
+        let ctrl = if variant == 1 or variant == 3 or variant == 4:
+          action else: TextBoxEnterBehavior.InsertNewline
+        let shift = if variant == 2: action else: TextBoxEnterBehavior.InsertNewline
+        let mods = case variant
+          of 0: default(UiModifiers)
+          of 1: {ModControl}
+          of 2: {ModShift}
+          of 3: {ModControl, ModShift}
+          else: {ModSuper}
+        template buildBox(): TextBoxResult =
+          b.textBox(text, "Box", state, enterBehavior = enter,
+            ctrlEnterBehavior = ctrl, shiftEnterBehavior = shift)
+        discard b.beginUiFrame(200, 120)
+        require(buildBox() == TextBoxResult.NoChange, "idle textbox should report no change")
+        b.endUiFrame(buildRenderCommands = false)
+        discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyTab}))
+        discard buildBox()
+        b.endUiFrame(buildRenderCommands = false)
+        state.selectionAnchor = 1
+        state.selectionActive = true
+        discard b.beginUiFrame(200, 120, input = UiInputSnapshot(
+          keysPressed: {KeyEnter}, modsDown: mods, textInput: payload))
+        let outcome = buildBox()
+        if action == TextBoxEnterBehavior.Submit:
+          require(outcome == TextBoxResult.Submitted and text == "abc",
+            "configured Enter submission should preserve text and not insert a newline")
+          require(b.focusedNode == noneNodeId(), "submission should clear focus")
+        else:
+          require(outcome == TextBoxResult.TextChanged and text == "a\n",
+            "configured Enter newline should replace the selection exactly once")
+          require(b.focusedNode != noneNodeId(), "newline insertion should keep focus")
+        b.endUiFrame(buildRenderCommands = false)
+        if action == TextBoxEnterBehavior.Submit:
+          require(not b.textInputRequest.active and not b.hasTextCursor(),
+            "submitted textbox should stop text input and hide its caret")
+        else:
+          discard b.beginUiFrame(200, 120, input = UiInputSnapshot(
+            keysRepeated: {KeyEnter}, modsDown: mods, textInput: payload))
+          require(buildBox() == TextBoxResult.TextChanged and text == "a\n\n",
+            "configured newline should support key repeat without duplicate newlines")
+          b.endUiFrame(buildRenderCommands = false)
+
+proc testTextBoxResultPrecedenceAndRepeats() =
+  var b = newBuilder(fixedMeasureText)
+  var text = "a"
+  let state = TextBoxStorage(cursorPos: 1)
+  template buildBox(): TextBoxResult =
+    b.textBox(text, "Box", state, enterBehavior = TextBoxEnterBehavior.Submit)
+  discard b.beginUiFrame(200, 120)
+  discard buildBox()
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyTab}))
+  discard buildBox()
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysRepeated: {KeyEnter}, textInput: "\n"))
+  require(buildBox() == TextBoxResult.NoChange and text == "a",
+    "repeated submit key should neither submit nor insert a newline")
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyEnter}, textInput: "b\n"))
+  require(buildBox() == TextBoxResult.Submitted and text == "ab",
+    "submission should take precedence over a same-frame text edit")
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyTab}))
+  discard buildBox()
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyEscape}, textInput: "c"))
+  require(buildBox() == TextBoxResult.Cancelled and text == "abc",
+    "cancellation should take precedence without reverting edits")
+  b.endUiFrame(buildRenderCommands = false)
+  require(not b.textInputRequest.active and not b.hasTextCursor(),
+    "cancelled textbox should stop text input and hide its caret")
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyTab}))
+  discard buildBox()
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyEnter, KeyEscape}))
+  require(buildBox() == TextBoxResult.Cancelled and text == "abc",
+    "cancellation should take precedence over a same-frame submission")
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200, 120, input = UiInputSnapshot(keysPressed: {KeyEscape}))
+  require(buildBox() == TextBoxResult.NoChange, "unfocused textbox should ignore Escape")
+  b.endUiFrame(buildRenderCommands = false)
+
 proc runTests() =
   testTerminalTextFieldIsOneRowHigh()
   testTextFieldKeyboardFocus()
@@ -717,6 +807,8 @@ proc runTests() =
   testWrappedTextBoxInTable()
   testWrappedTextBoxInScrollBox()
   testTextBoxWrapNavigation()
+  testTextBoxEnterBehaviors()
+  testTextBoxResultPrecedenceAndRepeats()
 
 when isMainModule:
   runTests()
