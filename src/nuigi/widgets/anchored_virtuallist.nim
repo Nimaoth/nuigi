@@ -29,6 +29,7 @@ type
     userData: int
     renderedRows: seq[tuple[itemIndex: int, top, height: float32]]
     pendingReveal: bool
+    pendingEnd: bool
     revealItem: int
     revealMargin, revealHeight: float32
     revealCenter, revealCenterOffscreen: bool
@@ -95,6 +96,14 @@ proc scrollByY*(storage: UiAnchoredVirtualListStorage, delta: float32) =
   storage.pendingDelta += delta
   storage.normalizePosition = storage.normalizePosition or delta != 0
   storage.pendingReveal = false
+  storage.pendingEnd = false
+  storage.cancelAnimation()
+
+proc scrollToEnd*(storage: UiAnchoredVirtualListStorage) =
+  ## Aligns the last row using this frame's measured height and viewport.
+  storage.pendingEnd = true
+  storage.pendingReveal = false
+  storage.pendingDelta = 0
   storage.cancelAnimation()
 
 proc scrollToEstimatedOffset*(storage: UiAnchoredVirtualListStorage, offset: float32) =
@@ -113,6 +122,7 @@ proc scrollToEstimatedOffset*(storage: UiAnchoredVirtualListStorage, offset: flo
   storage.normalizePosition = true
   storage.pendingDelta = 0
   storage.pendingReveal = false
+  storage.pendingEnd = false
   storage.cancelAnimation()
 
 proc scrollToItemAtOffset*(storage: UiAnchoredVirtualListStorage, itemIndex: int,
@@ -124,6 +134,7 @@ proc scrollToItemAtOffset*(storage: UiAnchoredVirtualListStorage, itemIndex: int
   storage.normalizePosition = true
   storage.pendingDelta = 0
   storage.pendingReveal = false
+  storage.pendingEnd = false
   storage.cancelAnimation()
   true
 
@@ -135,6 +146,7 @@ proc scrollToItem*(storage: UiAnchoredVirtualListStorage, itemIndex: int,
       max(viewportHeight, storage.viewportHeight) <= 0:
     return false
   storage.pendingReveal = true
+  storage.pendingEnd = false
   storage.revealItem = clamp(itemIndex, 0, storage.itemCount - 1)
   storage.revealMargin = margin
   storage.revealHeight = rangeHeight
@@ -254,6 +266,7 @@ proc anchoredVirtualListBuild(b: var UiBuilder, viewportIndex: int,
     storage.setViewportPosition(0, 0)
     storage.pendingDelta = 0
     storage.pendingReveal = false
+    storage.pendingEnd = false
     storage.cancelAnimation()
     storage.setHorizontalScrolling(false)
     storage.maxItemWidth = 0
@@ -273,6 +286,19 @@ proc anchoredVirtualListBuild(b: var UiBuilder, viewportIndex: int,
   var rows = newSeq[AnchoredRow]()
   template ensureRow(builder: var UiBuilder, item: int): float32 =
     ensureAnchoredRow(builder, storage, rows, viewportIndex, item)
+
+  if storage.pendingEnd:
+    let last = storage.itemCount - 1
+    let height = b.ensureRow(last)
+    let horizontalHeight = b.horizontalScrollbarHeight(storage,
+      b.frame.nodes[viewportIndex].size.x)
+    storage.viewportHeight = if fit:
+        max(0.0'f32, maxRowsHeight - horizontalHeight)
+      else:
+        max(0.0'f32, b.frame.nodes[rootIndex].size.y - rootPadding -
+          viewportPadding - horizontalHeight)
+    storage.setViewportPosition(last, storage.viewportHeight - height)
+    storage.pendingEnd = false
 
   if storage.position.itemIndex >= storage.itemCount:
     storage.setViewportPosition(storage.itemCount - 1, 0)
@@ -487,6 +513,7 @@ proc anchoredVirtualList*(b: var UiBuilder, itemCount: int,
         if abs(wheel) > 0.0001'f32:
           let delta = -wheel * storage.scrollSpeed
           storage.pendingReveal = false
+          storage.pendingEnd = false
           if b.backendType == UiBackendType.Terminal:
             storage.scrollByY(delta)
           else:

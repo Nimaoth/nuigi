@@ -1120,6 +1120,37 @@ proc testAnchoredCaretRevealAndWheel() =
   require(abs(storage.itemViewportTop(5) - (before - 20)) < 0.001'f32,
     "a stale tall-row sample must not move a now-visible measured target")
 
+proc testAnchoredEndUsesCurrentFrameGeometry() =
+  for terminal in [false, true]:
+    var b = newBuilder(fixedMeasureText)
+    if terminal:
+      b.backendType = UiBackendType.Terminal
+    var context = TestListContext(changedItemIndex: 99)
+    var storage: UiAnchoredVirtualListStorage = nil
+    for step in 0..<4:
+      context.changedItemHeight = if step mod 2 == 0: 800.0'f32 else: 20.0'f32
+      context.builtIndices.setLen(0)
+      discard b.beginUiFrame(200, 100 + step.float32 * 25)
+      storage = b.anchoredVirtualList(100, 30, buildVariableHeightItem,
+        cast[int](context.addr))
+      storage.scrollToEnd()
+      b.endUiFrame(buildRenderCommands = false)
+      require(abs(storage.itemViewportTop(99) + storage.itemHeight(99) -
+        storage.viewportHeight) <= 1, "end alignment must use the current measured row")
+      var viewport = -1
+      for i in 0..<b.nodes.len:
+        if Scrollable in b.nodes[i].flags:
+          viewport = i
+      require(viewport >= 0, "list viewport must exist")
+      var rowBottom = 0.0'f32
+      for i in 0..<b.nodes.len:
+        if b.nodes[i].parent == viewport:
+          rowBottom = max(rowBottom, b.nodes[i].pos.y + b.nodes[i].size.y)
+      require(abs(rowBottom - storage.viewportHeight) <= 1,
+        "rows must be drawn at the end in the same frame, not just update scroll state")
+      require(context.builtIndices.len < 12,
+        "end seeking must not measure the intervening history")
+
 proc testAnchoredFitEmptyAndTerminal() =
   for capped in [false, true]:
     var b = newBuilder(fixedMeasureText)
@@ -1158,6 +1189,7 @@ proc testAnchoredFitEmptyAndTerminal() =
     "terminal vertical positions must align to cells")
 
 proc runTests() =
+  testAnchoredEndUsesCurrentFrameGeometry()
   testAnchoredFitEmptyAndTerminal()
   testAnchoredViewportMeasurementsAndEditFrame()
   testAnchoredShrinkAndLocalBounds()
@@ -1192,6 +1224,7 @@ proc runTests() =
 
 when isMainModule:
   when defined(nuiAnchoredListTests):
+    testAnchoredEndUsesCurrentFrameGeometry()
     testAnchoredFitEmptyAndTerminal()
     testAnchoredViewportMeasurementsAndEditFrame()
     testAnchoredShrinkAndLocalBounds()
