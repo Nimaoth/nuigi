@@ -234,6 +234,18 @@ proc flexOrder*(b: var UiBuilder, value: int32): var UiBuilder {.discardable.} =
   b.markParentForPostProcessExt()
   b
 
+proc nodeBaseline(b: var UiBuilder, idx: int): float32 {.raises: [].} =
+  ## Distance from the top of the node to its first text baseline, or -1 if the node has no text.
+  let n = b.frame.nodes[idx].addr
+  if DrawText in n.flags and n.textIndex > 0:
+    let arrangement = b.getTextArrangement(b.nodeText(idx), -1.0'f32)
+    return b.nodeStyle(n).paddingY + arrangement.ascent
+  for childIdx in b.children(idx):
+    let childBaseline = b.nodeBaseline(childIdx)
+    if childBaseline >= 0.0'f32:
+      return b.frame.nodes[childIdx].pos.y + childBaseline
+  -1.0'f32
+
 proc applyFlexLayoutToChildren(b: var UiBuilder, parentIdx: int, parentFlex: ptr UiNodeFlex) {.raises: [].} =
   if parentIdx < 0 or parentIdx >= b.frame.nodes.len:
     return
@@ -274,10 +286,13 @@ proc applyFlexLayoutToChildren(b: var UiBuilder, parentIdx: int, parentFlex: ptr
   type
     FlexItem = object
       child: ptr UiNode
+      childIdx: int
       order: int32
       sourceOrder: int32
+      baseline: float32 # < 0 if not baseline aligned
 
     FlexLine = object
+      baseline: float32
       start: int32
       count: int32
       growSum: float32
@@ -310,6 +325,7 @@ proc applyFlexLayoutToChildren(b: var UiBuilder, parentIdx: int, parentFlex: ptr
 
     items.add(FlexItem(
       child: child,
+      childIdx: childIdx,
       order: childFlex.order,
       sourceOrder: sourceOrder,
     ))
@@ -490,6 +506,35 @@ proc applyFlexLayoutToChildren(b: var UiBuilder, parentIdx: int, parentFlex: ptr
       line.shrinkWeightSum += max(0.0'f32, childFlex.shrink) * max(0.0001'f32, main)
       line.crossSize = max(line.crossSize, crossSize(child))
 
+  # Stage 5b: baseline alignment grows each line to fit the largest ascent plus the largest descent.
+  if horizontal:
+    for lineIdx in 0 ..< lines.len:
+      let line = lines[lineIdx].addr
+      var maxAscent = 0.0'f32
+      var maxDescent = 0.0'f32
+      var any = false
+      for itemOffset in 0 ..< int(line.count):
+        let itemIdx = int(line.start) + itemOffset
+        let child = items[itemIdx].child
+        let childFlex = b.nodeFlex(child, true)
+        var align = childFlex.alignSelf
+        if align == FlexAlignAuto:
+          align = parentFlex.alignItems
+        items[itemIdx].baseline = -1.0'f32
+        if align != FlexAlignBaseline or FillY in child.flags:
+          continue
+        let childIdx = items[itemIdx].childIdx
+        var baseline = b.nodeBaseline(childIdx)
+        if baseline < 0.0'f32:
+          baseline = child.size.y
+        items[itemIdx].baseline = baseline
+        maxAscent = max(maxAscent, baseline)
+        maxDescent = max(maxDescent, child.size.y - baseline)
+        any = true
+      if any:
+        line.baseline = maxAscent
+        line.crossSize = max(line.crossSize, maxAscent + maxDescent)
+
   # Stage 6: compute cross-axis line packing and optional line stretching from align-content.
   var totalCross = 0.0'f32
   for lineIdx in 0 ..< lines.len:
@@ -619,7 +664,10 @@ proc applyFlexLayoutToChildren(b: var UiBuilder, parentIdx: int, parentFlex: ptr
         childCrossPos = max(0.0'f32, (line.crossSize - crossSize(child)) * 0.5'f32)
       of FlexAlignEnd:
         childCrossPos = max(0.0'f32, line.crossSize - crossSize(child))
-      of FlexAlignStart, FlexAlignBaseline, FlexAlignAuto:
+      of FlexAlignBaseline:
+        if horizontal and items[itemIdx].baseline >= 0.0'f32:
+          childCrossPos = max(0.0'f32, line.baseline - items[itemIdx].baseline)
+      of FlexAlignStart, FlexAlignAuto:
         discard
 
       if horizontal:
