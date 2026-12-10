@@ -1182,6 +1182,9 @@ type
 
     dragData*: DragData
       ## Current drag operation data (node id + user pointer).
+    externalDropConsumed*: bool
+      ## Set during a frame when a drop target handled (accepted or rejected) an OS drop.
+      ## Reset at the start of every frame.
 
   UiClipRect* = object
     ## An axis-aligned clipping rectangle.
@@ -3984,6 +3987,7 @@ proc beginUiFrame*(b: var UiBuilder, ctx: UiFrameContext): var UiBuilder {.disca
   b.textInputRequest = default(UiTextInputRequest)
   b.processKeyboardFocus(ctx.input)
   b.dragData.canDrop = false
+  b.externalDropConsumed = false
   b.syncExternalDrag(ctx.input)
 
   for i in 0 ..< b.animations.len:
@@ -8059,7 +8063,10 @@ proc endDrop*(b: var UiBuilder, canDrop: bool): bool =
   ## Store target acceptance even while dragging, and report a successful release
   ## (left-button release for in-app drags, OS drop for external drags).
   b.dragData.canDrop = canDrop
-  return canDrop and b.dragReleased()
+  let released = b.dragReleased()
+  if released and b.isExternalDrag():
+    b.externalDropConsumed = true
+  return canDrop and released
 
 proc externalDragData*(b: UiBuilder): UiExternalDragUserData =
   ## Payload of the active external (OS) drag, or nil when the active drag is
