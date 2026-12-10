@@ -10,7 +10,7 @@ include nuigi/util/compat2
 import std/[math, assertions, random]
 import nuigi/demo/[intro, big_example, faq_tree_table]
 import nuigi, nuigi/widgets, nuigi/layout/flex, nuigi/widgets/[plot, tree_table]
-import nuigi/widgets/[dynamic_virtuallist, anchored_virtuallist]
+import nuigi/widgets/[dynamic_virtuallist, anchored_virtuallist, cursor_anchored_virtuallist]
 import nuigi/core/[vecmath, arena, array_view]
 import nuigi/debug/profiler
 
@@ -849,6 +849,7 @@ var awText = ""
 var awTextBox = "A multiline text box.\nEdit this text."
 var awWrappedText = "This text wraps as the available width changes. " &
   "The editor grows to fit its contents."
+var awTextBoxResult = TextBoxResult.NoChange
 var awMenuOpen = false
 
 proc buildAllWidgetsExample*(b: var UiBuilder) =
@@ -986,8 +987,13 @@ proc buildAllWidgetsExample*(b: var UiBuilder) =
                 discard
 
     b.label("Wrapped textBox (fills width, fits height)")
-    discard b.textBox(awWrappedText, "Enter text...",
-      flags = {TextBoxWrap, TextBoxFillX, TextBoxFitY})
+    b.label("Enter: newline | Ctrl+Enter: submit | Escape: cancel")
+    let textBoxResult = b.textBox(awWrappedText, "Enter text...",
+      flags = {TextBoxWrap, TextBoxFillX, TextBoxFitY},
+      ctrlEnterBehavior = TextBoxEnterBehavior.Submit)
+    if textBoxResult != TextBoxResult.NoChange:
+      awTextBoxResult = textBoxResult
+    b.label("Last textBox result: " & $awTextBoxResult)
 
 # ---------------------------------------------------------------------------
 # Type 5 — complex widgets (fixed, dynamic and anchored virtual lists)
@@ -997,6 +1003,44 @@ var cvScroll = 0.0
 var cvItemCount = 200
 var cvFitItemCount = 3
 var cvAnchoredFitItemCount = 3
+var cvCursorItemCount = 50
+
+type CvInfiniteCursor = ref object of UiListCursor
+  itemIndex: int
+  itemCount: ptr int
+
+method clone(cursor: CvInfiniteCursor): UiListCursor =
+  CvInfiniteCursor(itemIndex: cursor.itemIndex, itemCount: cursor.itemCount)
+
+method key(cursor: CvInfiniteCursor): uint64 = cursor.itemIndex.uint64
+
+method resolve(cursor: CvInfiniteCursor): bool =
+  cursor.itemIndex >= 0 and cursor.itemIndex < cursor.itemCount[]
+
+method moveNext(cursor: CvInfiniteCursor): bool =
+  if cursor.itemIndex >= cursor.itemCount[] - 1:
+    return false
+  inc cursor.itemIndex
+  true
+
+method movePrev(cursor: CvInfiniteCursor): bool =
+  if cursor.itemIndex <= 0:
+    return false
+  dec cursor.itemIndex
+  true
+
+method estimateBefore(cursor: CvInfiniteCursor): int = cursor.itemIndex
+method estimateAfter(cursor: CvInfiniteCursor): int =
+  cursor.itemCount[] - 1 - cursor.itemIndex
+
+method canSeek(cursor: CvInfiniteCursor): bool = true
+method seekFraction(cursor: CvInfiniteCursor, fraction: float32): bool =
+  if fraction >= 1:
+    cursor.itemIndex = cursor.itemCount[] - 1
+  else:
+    cursor.itemIndex = int((cursor.itemCount[] - 1).float64 *
+      clamp(fraction, 0.0'f32, 1.0'f32).float64)
+  true
 
 proc cvFixedItem(b: var UiBuilder, itemIndex: int, userData: int) =
   discard b.fillX().fitY().paddingRelative(6.0'f32 / demoBaseFontSize)
@@ -1013,6 +1057,22 @@ proc cvDynItem(b: var UiBuilder, itemIndex: int, userData: int) =
   if itemIndex mod 3 == 0:
     b.labelWrapped("This row is taller: wrapped text that spans multiple lines to show variable-height measurement in the dynamic virtual list."):
       discard b.fillX().fontSize(13).textColor(b.themeTextStyle(UiStyleIndexMutedText)[].textColor)
+
+proc cvCursorItem(b: var UiBuilder, cursor: UiListCursor, userData: int) =
+  let item = CvInfiniteCursor(cursor)
+  if item.itemCount[] - 1 - item.itemIndex <= 10:
+    if item.itemCount[] <= high(int) - 50:
+      item.itemCount[] += 50
+    else:
+      item.itemCount[] = high(int)
+  discard b.fillX().fitY().layout(LayoutVertical)
+    .styleIndex(if item.itemIndex mod 2 == 0: UiStyleIndexRow else: UiStyleIndexRowAlt)
+    .fillBackground()
+  b.label("Cursor item " & $item.itemIndex):
+    discard b.textStyleIndex(int(UiStyleIndexLabelText))
+  if item.itemIndex mod 3 == 0:
+    b.labelWrapped("More items appear as you scroll toward the end."):
+      discard b.fillX().textStyleIndex(int(UiStyleIndexMutedText))
 
 proc buildComplexWidgetsExample*(b: var UiBuilder) =
   b.layoutVertical("complex-widgets"):
@@ -1137,6 +1197,20 @@ proc buildComplexWidgetsExample*(b: var UiBuilder) =
           discard b.anchoredVirtualList(cvAnchoredFitItemCount,
             if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 40.0'f32,
             cvDynItem)
+
+      nameCell("cursorAnchoredVirtualList", "An effectively endless list: reaching the last ten available items reveals 50 more. The scrollbar represents the currently available items.")
+      b.layoutVertical:
+        discard b.fillX().heightRelative(250.0'f32 / demoBaseFontSize)
+          .styleIndex(UiStyleIndexPanel)
+          .gapRelative(4.0'f32 / demoBaseFontSize)
+        b.label("Available items: " & $cvCursorItemCount):
+          discard b.textStyleIndex(int(UiStyleIndexMutedText))
+        b.node:
+          discard b.fillX().fillY()
+          let cursor = CvInfiniteCursor(itemIndex: 0, itemCount: cvCursorItemCount.addr)
+          discard b.cursorAnchoredVirtualList(cursor,
+            if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 40.0'f32,
+            cvCursorItem)
 
       b.node:
         discard b.fillX().heightRelative(220.0'f32 / demoBaseFontSize)
