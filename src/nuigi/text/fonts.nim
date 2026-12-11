@@ -62,6 +62,11 @@ type
 
   FontRenderFlags* = set[FontRenderFlag]
 
+  FontHinting* {.pure.} = enum
+    None ## No hinting: stroke weight scales smoothly with size.
+    Light ## FreeType light autohinter (vertical snapping only).
+    Full ## Font's native hinting (bytecode) / default FreeType behaviour.
+
   FontId* = int16
 
   TextMetrics* = object
@@ -128,6 +133,7 @@ type
 
   FontRender* = object
     flags*: FontRenderFlags
+    hinting: FontHinting # change via setHinting so caches get invalidated
     fonts*: seq[LoadedFont]
     fontAtlasWidth*: int
     fontAtlasHeight*: int
@@ -260,11 +266,14 @@ proc ensureFtPixelSize(r: var FontRender, fontIndex, fontSize: int): bool {.rais
   r.fonts[fontIndex].activePixelSize = fontSize
   true
 
-func glyphLoadFlags(font: LoadedFont): FT_Int32 {.inline.} =
+func glyphLoadFlags(r: FontRender, font: LoadedFont): FT_Int32 {.inline.} =
   if font.hasColor:
     FT_Int32(FT_LOAD_COLOR)
   else:
-    FT_Int32(FT_LOAD_DEFAULT)
+    case r.hinting
+    of FontHinting.None: FT_Int32(FT_LOAD_NO_HINTING)
+    of FontHinting.Light: FT_Int32(FT_LOAD_TARGET_LIGHT)
+    of FontHinting.Full: FT_Int32(FT_LOAD_DEFAULT)
 
 proc ftSetupSize(r: var FontRender, fontSize: int) {.raises: [].} =
   for i in 0 ..< r.fonts.len:
@@ -594,7 +603,7 @@ proc packFontGlyphOnDemand(r: var FontRender, fontIndex: int, glyphIndex: FT_UIn
   FT_Set_Transform(face, nil, delta)
 
   block:
-    discard FT_Load_Glyph(face, glyphIndex, glyphLoadFlags(r.fonts[fontIndex]))
+    discard FT_Load_Glyph(face, glyphIndex, r.glyphLoadFlags(r.fonts[fontIndex]))
   var pc = PackedChar()
   pc.xadvance = face.glyph.advance.x.cfloat / 64.0
   block:
@@ -927,7 +936,7 @@ proc ftGlyphAdvanceCached(r: var FontRender, fontIndex: int, glyphIndex: FT_UInt
   if face == nil:
     return 0
   block:
-    discard FT_Load_Glyph(face, glyphIndex, glyphLoadFlags(r.fonts[fontIndex]))
+    discard FT_Load_Glyph(face, glyphIndex, r.glyphLoadFlags(r.fonts[fontIndex]))
   let adv = face.glyph.advance.x.cfloat / 64.0
   try:
     r.glyphAdvanceCache[key] = adv
@@ -1638,6 +1647,18 @@ proc resetFontAtlas*(r: var FontRender, grow: bool) {.raises: [].} =
   r.textMeshCache.clear()
   r.textMeshLruHead = nil   # drop the LRU ring so it can't dangle into stale nodes
 
+proc hinting*(r: FontRender): FontHinting {.inline.} = r.hinting
+
+proc setHinting*(r: var FontRender, hinting: FontHinting) {.raises: [].} =
+  ## Changes hinting and invalidates rasterized glyphs and cached advances.
+  ## Callers must also drop any text layout/widget caches that depend on advances.
+  if r.hinting == hinting:
+    return
+  r.hinting = hinting
+  r.glyphAdvanceCache.clear()
+  r.fontAtlasNeedsReset = true
+  r.resetFontAtlas(false)
+
 proc init*(r: var FontRender, flags: FontRenderFlags = {
   FontRenderFlag.SubpixelPhasing, FontRenderFlag.PixelSnapping},
   maxFontAtlasSize: int = defaultMaxFontAtlasSize,
@@ -1648,6 +1669,7 @@ proc init*(r: var FontRender, flags: FontRenderFlags = {
   r.fontFamilies = initTable[string, array[4, FontId]]()
   r.textMeshLruHead = nil
   r.flags = flags
+  r.hinting = FontHinting.Light
   r.glyphPackingBudgetNs = glyphPackingBudgetNs
   r.textMeshCacheCapacity = defaultTextMeshCacheCapacity
   r.beginFontRenderFrame()

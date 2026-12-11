@@ -920,6 +920,14 @@ proc buildSettingsWindow*(app: var Sdl3App) =
           of 1: app.fontRender.flags = {FontRenderFlag.PixelSnapping} + lcdFlags
           else: app.fontRender.flags = lcdFlags
           app.requestRender()
+        b.label("Glyph Hinting")
+        let glyphHintingLabelId = b.lastNode.id
+        var hintingSelected = app.fontRender.hinting.ord
+        if b.dropdown(["None", "Light", "Full"], hintingSelected,
+            labelledBy = glyphHintingLabelId):
+          app.fontRender.setHinting(FontHinting(hintingSelected))
+          app.ui.clearWidgetCaches()
+          app.requestRender()
         when not defined(emscripten):
           b.label("LCD Subpixel Text")
           let lcdLabelId = b.lastNode.id
