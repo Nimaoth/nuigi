@@ -529,6 +529,9 @@ type
     textFlags*: UiTextFlags
       ## Style flags (bold, italic, underline, strikethrough) passed to the
       ## arrangement backend and included in the font cache key.
+    layout*: UiTextLayoutOptions
+      ## Line layout overrides (first line offset in layout pixels, not scaled by `fontScale`,
+      ## line height and baseline). Needs `UiBuilder.measureTextLayout`.
     measuredTextSizeCache*: Vec2
       ## Cached measured size of the laid-out text, invalidated by `measuredTextDirty`.
     measuredTextDirty*: bool
@@ -936,11 +939,15 @@ type
       ## Tick of last use; drives LRU eviction.
     maxWidth*: float32
       ## Wrap width used (<= 0 means no wrap).
+    layout*: UiTextLayoutOptions
+      ## Layout overrides used (part of the cache key).
     arrangement*: UiTextArrangement
       ## The cached text arrangement (glyph positions, no atlas UVs).
 
   UiMeasureTextFn* = proc(text: openArray[char], fontId: UiFontId, fontSize: float32, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement {.raises: [].}
     ## Callback that shapes/wraps `text` into a cached `UiTextArrangement` (no atlas UVs).
+  UiMeasureTextLayoutFn* = proc(text: openArray[char], fontId: UiFontId, fontSize: float32, maxWidth: float32, textFlags: UiTextFlags, layout: UiTextLayoutOptions): UiTextArrangement {.raises: [].}
+    ## Like `UiMeasureTextFn`, with line layout overrides.
   UiBuildTextMeshFn* = proc(arrangement: UiTextArrangement, pos: Vec2,
     screenOffset: Vec2, color: UiColor, transform: UiAffine2,
     mode: UiTextRenderMode): tuple[data: ptr UncheckedArray[UiVertex], count: int, mode: UiTextRenderMode] {.raises: [].}
@@ -1143,6 +1150,8 @@ type
       ## Monotonic tick used for LRU eviction.
     measureText*: UiMeasureTextFn
       ## Callback that lays out text (set at `newBuilder`).
+    measureTextLayout*: UiMeasureTextLayoutFn
+      ## Optional; without it layout overrides are ignored by measurement.
     buildTextMesh*: UiBuildTextMeshFn
       ## Optional callback that builds text meshes (set at `newBuilder`).
     openUrlFn*: UiOpenUrlFn
@@ -1581,8 +1590,8 @@ proc deferPostProcess*(b: var UiBuilder): var UiBuilder {.discardable.}
 proc keepAlive*(b: var UiBuilder, nodeId: UiNodeId)
   ## Prevent node storage from being garbage-collected this frame.
 
-proc makeTextArrangementKey(text: UiString, fontSize: float32, fontId: UiFontId, maxWidth: float32 = -1, textFlags: UiTextFlags = {}): uint64 {.inline, raises: [].} =
-  let a = !$(text.valueHash !& nui_hash.hash(fontSize) !& nui_hash.hash(maxWidth) !& nui_hash.hash(fontId) !& nui_hash.hash(textFlagBits(textFlags)))
+proc makeTextArrangementKey(text: UiString, fontSize: float32, fontId: UiFontId, maxWidth: float32 = -1, textFlags: UiTextFlags = {}, layout: UiTextLayoutOptions = UiTextLayoutOptions()): uint64 {.inline, raises: [].} =
+  let a = !$(text.valueHash !& nui_hash.hash(fontSize) !& nui_hash.hash(maxWidth) !& nui_hash.hash(fontId) !& nui_hash.hash(textFlagBits(textFlags)) !& nui_hash.hash(layout.firstLineOffset) !& nui_hash.hash(layout.lineHeight) !& nui_hash.hash(layout.baseline))
   uint64(a)
 
 proc evictOldestTextArrangement(b: var UiBuilder) {.raises: [].} =
@@ -1614,7 +1623,9 @@ proc buildTextArrangement(b: UiBuilder, text: ptr UiNodeText, key: uint64, maxWi
   ## Arrange text without building atlas UVs or render vertices.
   prof("buildTextArrangement")
   result = UiTextArrangementCacheEntry()
-  if b.measureText != nil:
+  if b.measureTextLayout != nil and not text.layout.isDefault:
+    result.arrangement = b.measureTextLayout(text.text.toOpenArray, text.fontId, text.fontSize * b.fontScale, maxWidth, text.textFlags, text.layout)
+  elif b.measureText != nil:
     result.arrangement = b.measureText(text.text.toOpenArray, text.fontId, text.fontSize * b.fontScale, maxWidth, text.textFlags)
   result.arrangement.fontSize = text.fontSize * b.fontScale
   result.arrangement.textFlags = text.textFlags
@@ -1626,16 +1637,17 @@ proc buildTextArrangement(b: UiBuilder, text: ptr UiNodeText, key: uint64, maxWi
   result.fontId = text.fontId
   result.textFlags = text.textFlags
   result.maxWidth = maxWidth
+  result.layout = text.layout
 
 proc getTextArrangement*(b: var UiBuilder, text: ptr UiNodeText, maxWidth: float32 = -1): ptr UiTextArrangement {.raises: [].} =
   prof("getTextArrangement")
-  let key = makeTextArrangementKey(text.text, text.fontSize * b.fontScale, text.fontId, maxWidth, text.textFlags)
+  let key = makeTextArrangementKey(text.text, text.fontSize * b.fontScale, text.fontId, maxWidth, text.textFlags, text.layout)
   inc b.textArrangementTick
 
   let idx = onRaiseQuit(b.textArrangementLookup.getOrDefault(key, -1))
   if idx >= 0 and idx < b.textArrangementEntries.len:
     let entry = b.textArrangementEntries[idx].addr
-    if entry.key == key and entry.text == text.text and entry.fontSize == text.fontSize and entry.fontId == text.fontId and entry.textFlags == text.textFlags and entry.maxWidth == maxWidth:
+    if entry.key == key and entry.text == text.text and entry.fontSize == text.fontSize and entry.fontId == text.fontId and entry.textFlags == text.textFlags and entry.maxWidth == maxWidth and entry.layout == text.layout:
       entry.lastUsedTick = b.textArrangementTick
       return entry.arrangement.addr
 
@@ -1656,22 +1668,25 @@ proc getTextArrangement*(b: var UiBuilder, text: ptr UiNodeText, maxWidth: float
   b.textArrangementEntries[newIdx].arrangement.addr
 
 proc getTextArrangement*(b: var UiBuilder, text: openArray[char], fontId: UiFontId,
-    fontSize: float32, maxWidth: float32 = -1, textFlags: UiTextFlags = {}): ptr UiTextArrangement {.raises: [].} =
+    fontSize: float32, maxWidth: float32 = -1, textFlags: UiTextFlags = {},
+    layout: UiTextLayoutOptions = UiTextLayoutOptions()): ptr UiTextArrangement {.raises: [].} =
   ## Borrowed-view arrangement lookup without allocating. The caller must keep
   ## `text` alive until the call returns; cache inserts copy into an owned string.
   prof("getTextArrangementView")
   let borrowed = uiString(text)
-  let key = makeTextArrangementKey(borrowed, fontSize * b.fontScale, fontId, maxWidth, textFlags)
+  let key = makeTextArrangementKey(borrowed, fontSize * b.fontScale, fontId, maxWidth, textFlags, layout)
   inc b.textArrangementTick
 
   let idx = onRaiseQuit(b.textArrangementLookup.getOrDefault(key, -1))
   if idx >= 0 and idx < b.textArrangementEntries.len:
     let entry = b.textArrangementEntries[idx].addr
     if entry.key == key and entry.text == borrowed and entry.fontSize == fontSize and
-        entry.fontId == fontId and entry.textFlags == textFlags and entry.maxWidth == maxWidth:
+        entry.fontId == fontId and entry.textFlags == textFlags and entry.maxWidth == maxWidth and
+        entry.layout == layout:
       entry.lastUsedTick = b.textArrangementTick
       return entry.arrangement.addr
-    var tmp = UiNodeText(text: borrowed, fontSize: fontSize, fontId: fontId, textFlags: textFlags)
+    var tmp = UiNodeText(text: borrowed, fontSize: fontSize, fontId: fontId, textFlags: textFlags,
+      layout: layout)
     entry[] = b.buildTextArrangement(tmp.addr, key, maxWidth)
     entry.lastUsedTick = b.textArrangementTick
     return entry.arrangement.addr
@@ -1682,7 +1697,8 @@ proc getTextArrangement*(b: var UiBuilder, text: openArray[char], fontId: UiFont
   if b.textArrangementEntries.len >= b.textArrangementCacheCapacity:
     b.evictOldestTextArrangement()
 
-  var tmp = UiNodeText(text: borrowed, fontSize: fontSize, fontId: fontId, textFlags: textFlags)
+  var tmp = UiNodeText(text: borrowed, fontSize: fontSize, fontId: fontId, textFlags: textFlags,
+    layout: layout)
   let newIdx = b.textArrangementEntries.len
   b.textArrangementEntries.add(b.buildTextArrangement(tmp.addr, key, maxWidth))
   b.textArrangementEntries[newIdx].lastUsedTick = b.textArrangementTick
@@ -5040,22 +5056,30 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
     if UiTextFlag.Underline in nodeText.textFlags and arrangement.size.x > 0.0'f32:
       let thickness = max(1.0'f32, round(if nodeText.underlineThickness > 0.0'f32:
         nodeText.underlineThickness else: arrangement.fontSize / 14.0'f32))
-      let y = min(max(0.0'f32, arrangement.size.y - thickness),
-        arrangement.ascent + max(1.0'f32, arrangement.fontSize * 0.05'f32))
       let underlineColor = if nodeText.underlineColor.a > 0.0'f32:
         nodeText.underlineColor else: nodeText.textColor
-      let (vertexData, vertexCount) = buildRectFillVertices(b.frame.arena,
-        contentOrigin + vec2(0.0'f32, y), vec2(arrangement.size.x, thickness),
-        underlineColor, 0.0'f32)
-      if vertexData != nil and vertexCount > 0:
-        for vertexIndex in 0 ..< vertexCount:
-          vertexData[vertexIndex].pos = transform * vertexData[vertexIndex].pos
-        b.pushMeshRenderCommand(layerIndex, UiRenderCommand(
-          kind: CmdRawVertices,
-          nodeIndex: idx.int32,
-          vertexData: vertexData,
-          vertexCount: vertexCount.int32,
-        ), clipStack)
+      let perLine = arrangement.lineEnds.len > 0
+      let lineCount = if perLine: arrangement.lineEnds.len else: 1
+      let lineHeight = if perLine: arrangement.ascent - arrangement.descent else: arrangement.size.y
+      for line in 0 ..< lineCount:
+        let x0 = if perLine and line == 0: arrangement.firstLineOffset else: 0.0'f32
+        let x1 = if perLine: arrangement.lineEnds[line] else: arrangement.size.x
+        if x1 - x0 <= 0.0'f32:
+          continue
+        let y = line.float32 * lineHeight + min(max(0.0'f32, lineHeight - thickness),
+          arrangement.ascent + max(1.0'f32, arrangement.fontSize * 0.05'f32))
+        let (vertexData, vertexCount) = buildRectFillVertices(b.frame.arena,
+          contentOrigin + vec2(x0, y), vec2(x1 - x0, thickness),
+          underlineColor, 0.0'f32)
+        if vertexData != nil and vertexCount > 0:
+          for vertexIndex in 0 ..< vertexCount:
+            vertexData[vertexIndex].pos = transform * vertexData[vertexIndex].pos
+          b.pushMeshRenderCommand(layerIndex, UiRenderCommand(
+            kind: CmdRawVertices,
+            nodeIndex: idx.int32,
+            vertexData: vertexData,
+            vertexCount: vertexCount.int32,
+          ), clipStack)
 
   for cmd in b.nodeCustomCommands(n)[]:
     let outCmd = b.resolveCustomRenderCommand(cmd, idx, contentOrigin, transform, transform)
@@ -5197,17 +5221,25 @@ proc buildRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedL
     if UiTextFlag.Underline in nodeText.textFlags and arrangement.size.x > 0.0'f32:
       let thickness = max(1.0'f32, round(if nodeText.underlineThickness > 0.0'f32:
         nodeText.underlineThickness else: arrangement.fontSize / 14.0'f32))
-      let y = min(max(0.0'f32, arrangement.size.y - thickness),
-        arrangement.ascent + max(1.0'f32, arrangement.fontSize * 0.05'f32))
       let underlineColor = if nodeText.underlineColor.a > 0.0'f32:
         nodeText.underlineColor else: nodeText.textColor
-      b.pushRenderCommand(layerIndex, UiRenderCommand(
-        kind: CmdRectFill,
-        nodeIndex: idx.int32,
-        color: underlineColor,
-        pos: contentOrigin + vec2(0.0'f32, y),
-        size: vec2(arrangement.size.x, thickness),
-      ), clipStack)
+      let perLine = arrangement.lineEnds.len > 0
+      let lineCount = if perLine: arrangement.lineEnds.len else: 1
+      let lineHeight = if perLine: arrangement.ascent - arrangement.descent else: arrangement.size.y
+      for line in 0 ..< lineCount:
+        let x0 = if perLine and line == 0: arrangement.firstLineOffset else: 0.0'f32
+        let x1 = if perLine: arrangement.lineEnds[line] else: arrangement.size.x
+        if x1 - x0 <= 0.0'f32:
+          continue
+        let y = line.float32 * lineHeight + min(max(0.0'f32, lineHeight - thickness),
+          arrangement.ascent + max(1.0'f32, arrangement.fontSize * 0.05'f32))
+        b.pushRenderCommand(layerIndex, UiRenderCommand(
+          kind: CmdRectFill,
+          nodeIndex: idx.int32,
+          color: underlineColor,
+          pos: contentOrigin + vec2(x0, y),
+          size: vec2(x1 - x0, thickness),
+        ), clipStack)
   for cmd in b.nodeCustomCommands(n)[]:
     let outCmd = b.resolveCustomRenderCommand(cmd, idx, contentOrigin, identityAffine2(), renderTransform)
     b.pushRenderCommand(layerIndex, outCmd, clipStack)
@@ -6898,6 +6930,20 @@ proc fontId*(b: var UiBuilder, fontId: UiFontId): var UiBuilder {.discardable.} 
   var t = addr(b.ensureNodeText(b.currentNode))
   if t.fontId != fontId:
     t.fontId = fontId
+    t.measuredTextDirty = true
+    b.updateNodeFit(b.currentNode)
+  b
+
+proc textLayout*(b: var UiBuilder, layout: UiTextLayoutOptions): var UiBuilder {.discardable.} =
+  ## Set line layout overrides for the current node's text: `firstLineOffset` starts the first line
+  ## at that x (shrinking its available width), `lineHeight`/`baseline` override the font's line
+  ## metrics. Together with `UiTextArrangement.lastLineWidth` and `numLines` this lets consecutive
+  ## text nodes continue each other. Call after `textStyleIndex`, which resets the text slot.
+  ## Needs `UiBuilder.measureTextLayout`.
+  b.currentNode.flags.incl DrawText
+  var t = addr(b.ensureNodeText(b.currentNode))
+  if t.layout != layout:
+    t.layout = layout
     t.measuredTextDirty = true
     b.updateNodeFit(b.currentNode)
   b

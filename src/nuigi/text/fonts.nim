@@ -628,7 +628,7 @@ proc packFontGlyphOnDemand(r: var FontRender, fontIndex: int, glyphIndex: FT_UIn
   r.glyphPackingTimeNs += timer.getTicksNS() - packingStart
 
 when useHarfbuzz:
-  proc tryBuildArrangementWithHarfBuzz(r: var FontRender, text: string, fontSize: float32, sizeIdx: int, asc: cfloat, desc: cfloat, arrangement: var UiTextArrangement, primaryFont: int, maxWidth: float32 = -1.0'f32): bool {.raises: [].} =
+  proc tryBuildArrangementWithHarfBuzz(r: var FontRender, text: string, fontSize: float32, sizeIdx: int, asc: cfloat, desc: cfloat, arrangement: var UiTextArrangement, primaryFont: int, maxWidth: float32 = -1.0'f32, firstLineOffset: float32 = 0.0'f32): bool {.raises: [].} =
     if r.fonts.len == 0:
       return false
 
@@ -796,7 +796,9 @@ when useHarfbuzz:
               flags: glyph.flags,
             )
 
-      proc buildWrappedLines(layout: HbLineLayout, boxWidth: float32): seq[Slice[int]] =
+      proc buildWrappedLines(layout: HbLineLayout, boxWidth: float32, offset: float32): seq[Slice[int]] =
+        ## `offset` is the start of the first line. If nothing fits next to it the first line
+        ## is left empty (an empty slice).
         if layout.glyphs.len == 0:
           return
         if boxWidth <= 0.0'f32:
@@ -804,14 +806,25 @@ when useHarfbuzz:
           return
 
         var lineStart = 0
-        var lineWidth = 0.0'f32
+        var lineWidth = offset
         var lastBreak = -1
         var lastSafeBreak = -1
         var glyphIndex = 0
 
         while glyphIndex < layout.glyphs.len:
           let width = abs(layout.glyphs[glyphIndex].xAdvance)
-          if glyphIndex > lineStart and lineWidth + width > boxWidth:
+          if (glyphIndex > lineStart or (offset > 0.0'f32 and result.len == 0)) and
+              lineWidth + width > boxWidth:
+            if offset > 0.0'f32 and result.len == 0 and lastBreak < lineStart and
+                not layout.sourceIsWhitespace(layout.glyphs[glyphIndex].sourceStart,
+                  layout.glyphs[glyphIndex].sourceEnd):
+              # Nothing fits next to the offset, leave the first line empty.
+              result.add lineStart .. lineStart - 1
+              lineWidth = 0.0'f32
+              lastBreak = -1
+              lastSafeBreak = -1
+              glyphIndex = lineStart
+              continue
             let breakIndex =
               if lastBreak >= lineStart and lastBreak < glyphIndex:
                 lastBreak
@@ -854,18 +867,27 @@ when useHarfbuzz:
 
       var lineY: float32 = 0.0'f32
       var maxLineWidth: float32 = 0.0'f32
+      var lastLineWidth: float32 = 0.0'f32
+      var numLines = 0
+      var pendingOffset = max(0.0'f32, firstLineOffset)
       let lineHeight = (asc - desc).float32
 
       for rawLine in inputLines:
         let layout = shapeLine(rawLine)
-        let wrapped = layout.buildWrappedLines(maxWidth)
+        let wrapped = layout.buildWrappedLines(maxWidth, pendingOffset)
 
         if wrapped.len == 0:
           lineY += lineHeight
+          inc numLines
+          lastLineWidth = pendingOffset
+          arrangement.lineEnds.add pendingOffset
+          maxLineWidth = max(maxLineWidth, pendingOffset)
+          pendingOffset = 0.0'f32
           continue
 
         for line in wrapped:
-          var penX: float32 = 0.0'f32
+          var penX: float32 = pendingOffset
+          pendingOffset = 0.0'f32
           for glyphIndex in line:
             let glyph = layout.glyphs[glyphIndex]
             if glyph.gi != 0:
@@ -878,9 +900,14 @@ when useHarfbuzz:
 
           if penX > maxLineWidth:
             maxLineWidth = penX
+          lastLineWidth = penX
+          arrangement.lineEnds.add penX
+          inc numLines
           lineY += lineHeight
 
       arrangement.size = vec2(max(0.0'f32, maxLineWidth), max(1.0'f32, lineY))
+      arrangement.numLines = numLines.int32
+      arrangement.lastLineWidth = lastLineWidth
       arrangement.contentHash = arrangement.glyphs.hash
       return true
     except Exception:
@@ -981,7 +1008,7 @@ proc buildArrangementGlyphsAt(r: var FontRender, text: openArray[char], sizeIdx:
 
 proc buildArrangementLegacy(r: var FontRender, text: string, sizeIdx: int,
     asc, desc: cfloat, maxWidth: float32, arrangement: var UiTextArrangement,
-    primaryFont: int) {.raises: [].} =
+    primaryFont: int, firstLineOffset: float32 = 0.0'f32) {.raises: [].} =
   type LegacyGlyph = object
     rune: Rune
     fontIndex: int
@@ -1023,8 +1050,8 @@ proc buildArrangementLegacy(r: var FontRender, text: string, sizeIdx: int,
     kern.x.cfloat / 64.0
 
   proc emitLine(renderer: var FontRender, glyphs: seq[LegacyGlyph], first, last: int,
-      baselineY: cfloat, output: var UiTextArrangement): cfloat =
-    var penX: cfloat = 0
+      baselineY, startX: cfloat, output: var UiTextArrangement): cfloat =
+    var penX: cfloat = startX
     var previous = LegacyGlyph(fontIndex: -1)
     for glyphIndex in first .. last:
       let glyph = glyphs[glyphIndex]
@@ -1043,6 +1070,10 @@ proc buildArrangementLegacy(r: var FontRender, text: string, sizeIdx: int,
   let lineHeight = asc - desc
   var lineY: cfloat = 0
   var maxLineWidth: cfloat = 0
+  var lastLineWidth: cfloat = 0
+  var numLines = 0
+  # Only the first line of the text starts at the offset.
+  var pendingOffset: cfloat = max(0.0'f32, firstLineOffset).cfloat
   var hasOverwideGlyphLine = false
   var inputLines = text.splitLines()
   if inputLines.len == 0:
@@ -1071,19 +1102,24 @@ proc buildArrangementLegacy(r: var FontRender, text: string, sizeIdx: int,
 
     if glyphs.len == 0:
       lineY += lineHeight
+      inc numLines
+      lastLineWidth = pendingOffset
+      arrangement.lineEnds.add pendingOffset.float32
+      maxLineWidth = max(maxLineWidth, pendingOffset)
+      pendingOffset = 0
       continue
 
     var lineStart = 0
     while lineStart < glyphs.len:
       var lineEnd = lineStart
-      var lineWidth: cfloat = 0
+      var lineWidth: cfloat = pendingOffset
       var lastBreak = -1
       var previous = LegacyGlyph(fontIndex: -1)
 
       while lineEnd < glyphs.len:
         let glyph = glyphs[lineEnd]
         let nextWidth = lineWidth + kerning(r, previous, glyph) + glyph.advance
-        if maxWidth > 0.0'f32 and lineEnd > lineStart and nextWidth > maxWidth:
+        if maxWidth > 0.0'f32 and (lineEnd > lineStart or pendingOffset > 0) and nextWidth > maxWidth:
           break
         lineWidth = nextWidth
         if canBreakAfter(glyph.rune) or
@@ -1091,6 +1127,19 @@ proc buildArrangementLegacy(r: var FontRender, text: string, sizeIdx: int,
           lastBreak = lineEnd
         previous = glyph
         inc lineEnd
+
+      if pendingOffset > 0 and lineEnd < glyphs.len and lastBreak < lineStart and
+          (lineEnd == lineStart or not glyphs[lineEnd].rune.isWhiteSpace):
+        # Nothing fits next to the offset, leave the first line empty.
+        lineY += lineHeight
+        inc numLines
+        lastLineWidth = 0
+        arrangement.lineEnds.add pendingOffset.float32
+        maxLineWidth = max(maxLineWidth, pendingOffset)
+        pendingOffset = 0
+        while lineStart < glyphs.len and glyphs[lineStart].rune.isWhiteSpace:
+          inc lineStart
+        continue
 
       var nextLineStart = lineEnd
       if lineEnd < glyphs.len:
@@ -1114,17 +1163,23 @@ proc buildArrangementLegacy(r: var FontRender, text: string, sizeIdx: int,
         "legacy text wrapping must emit a non-empty in-bounds line"
       assert nextLineStart >= lineEnd and nextLineStart <= glyphs.len,
         "legacy text continuation must advance past the emitted line"
-      let width = emitLine(r, glyphs, lineStart, lineEnd - 1, lineY + asc, arrangement)
+      let width = emitLine(r, glyphs, lineStart, lineEnd - 1, lineY + asc, pendingOffset, arrangement)
+      pendingOffset = 0
       let singleOverwideGlyph =
         lineEnd == lineStart + 1 and glyphs[lineStart].advance > maxWidth
       hasOverwideGlyphLine = hasOverwideGlyphLine or singleOverwideGlyph
       assert maxWidth <= 0.0'f32 or width <= maxWidth + 0.01'f32 or singleOverwideGlyph,
         "legacy text line exceeds maxWidth without an overwide glyph"
       maxLineWidth = max(maxLineWidth, width)
+      lastLineWidth = width
+      arrangement.lineEnds.add width.float32
+      inc numLines
       lineY += lineHeight
       lineStart = nextLineStart
 
   arrangement.size = vec2(max(0.0'f32, maxLineWidth.float32), max(1.0'f32, lineY.float32))
+  arrangement.numLines = numLines.int32
+  arrangement.lastLineWidth = lastLineWidth.float32
   assert maxWidth <= 0.0'f32 or arrangement.size.x <= maxWidth + 0.01'f32 or
     hasOverwideGlyphLine,
     "legacy text arrangement width must reflect its emitted lines"
@@ -1420,11 +1475,19 @@ proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
     vertices, complete)
   result.mode = mode
 
-proc arrangeText*(r: var FontRender, text: openArray[char], fontSize: float32, fontId: FontId, maxWidth: float32 = -1.0'f32, textFlags: UiTextFlags = {}): UiTextArrangement {.raises: [].} =
+proc arrangeText*(r: var FontRender, text: openArray[char], fontSize: float32, fontId: FontId, maxWidth: float32 = -1.0'f32, textFlags: UiTextFlags = {}, layout: UiTextLayoutOptions = UiTextLayoutOptions()): UiTextArrangement {.raises: [].} =
+  ## `layout.firstLineOffset` starts the first line at that x position (and shrinks its available
+  ## width), so text can continue after the end of a preceding run. `layout.lineHeight` and
+  ## `layout.baseline` override the font's line metrics. See `UiTextArrangement.lastLineWidth`
+  ## and `numLines`.
   prof("arrangeText")
+  let firstLineOffset = max(0.0'f32, layout.firstLineOffset)
   result = UiTextArrangement(
     fontSize: fontSize,
     textFlags: textFlags,
+    firstLineOffset: firstLineOffset,
+    numLines: 1,
+    lastLineWidth: firstLineOffset,
   )
 
   if r.fonts.len == 0:
@@ -1435,7 +1498,11 @@ proc arrangeText*(r: var FontRender, text: openArray[char], fontSize: float32, f
 
   let sizeIdx = fontSize.int
   r.ftSetupSize(sizeIdx)
-  let (asc, desc) = r.ftAscentDescent(primaryFont)
+  var (asc, desc) = r.ftAscentDescent(primaryFont)
+  if layout.lineHeight > 0.0'f32:
+    if layout.baseline > 0.0'f32:
+      asc = layout.baseline.cfloat
+    desc = asc - layout.lineHeight.cfloat
   result.ascent = asc.float32
   result.descent = desc.float32
   result.size.y = (asc - desc).float32
@@ -1446,10 +1513,10 @@ proc arrangeText*(r: var FontRender, text: openArray[char], fontSize: float32, f
     textOwned.add(ch)
 
   when useHarfbuzz:
-    if r.tryBuildArrangementWithHarfBuzz(textOwned, fontSize, sizeIdx, asc, desc, result, primaryFont, maxWidth):
+    if r.tryBuildArrangementWithHarfBuzz(textOwned, fontSize, sizeIdx, asc, desc, result, primaryFont, maxWidth, firstLineOffset):
       return
 
-  r.buildArrangementLegacy(textOwned, sizeIdx, asc, desc, maxWidth, result, primaryFont)
+  r.buildArrangementLegacy(textOwned, sizeIdx, asc, desc, maxWidth, result, primaryFont, firstLineOffset)
 
 proc addFontFace*(r: var FontRender, name: string, content: string): FontId {.raises: [].} =
   if cast[pointer](r.fontLibrary) == nil:

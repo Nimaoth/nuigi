@@ -130,6 +130,39 @@ proc main() =
   let explicitLines = renderer.arrangeText("one\ntwo", fontSize, fontId)
   assert explicitLines.lineCount == 2
 
+  assert unlimited.numLines == 1 and abs(unlimited.lastLineWidth - unlimited.size.x) < 0.01'f32
+  assert wrapped.numLines == 2
+
+  let offsetWidth = prefix.size.x + suffix.size.x + 0.1'f32
+  let offsetText = renderer.arrangeText("world", fontSize, fontId,
+    layout = UiTextLayoutOptions(firstLineOffset: 30.0'f32))
+  assert offsetText.numLines == 1
+  assert abs(offsetText.glyphs[0].pos.x - 30.0'f32) < 0.01'f32
+  assert abs(offsetText.lastLineWidth - (30.0'f32 + suffix.size.x)) < 0.01'f32
+
+  # "hello " fits next to the offset, "world" wraps.
+  let offsetWrapped = renderer.arrangeText("hello world", fontSize, fontId, offsetWidth,
+    layout = UiTextLayoutOptions(firstLineOffset: suffix.size.x))
+  assert offsetWrapped.numLines == 2
+  assert abs(offsetWrapped.glyphs[0].pos.x - suffix.size.x) < 0.01'f32
+  assert abs(offsetWrapped.lastLineWidth - suffix.size.x) < 0.01'f32
+  offsetWrapped.requireWithinWidth(offsetWidth)
+
+  # Not even the first word fits, so the first line stays empty.
+  let offsetEmptyFirst = renderer.arrangeText("hello world", fontSize, fontId, offsetWidth,
+    layout = UiTextLayoutOptions(firstLineOffset: offsetWidth - 1.0'f32))
+  assert offsetEmptyFirst.numLines == 2
+  assert abs(offsetEmptyFirst.glyphs[0].pos.x) < 0.01'f32
+  assert offsetEmptyFirst.glyphs[0].pos.y > unlimited.glyphs[0].pos.y + 1.0'f32
+  offsetEmptyFirst.requireWithinWidth(offsetWidth)
+
+  let tall = renderer.arrangeText("hello world", fontSize, fontId, wrapWidth,
+    layout = UiTextLayoutOptions(lineHeight: 50.0'f32, baseline: 40.0'f32))
+  assert tall.numLines == 2
+  assert abs(tall.size.y - 100.0'f32) < 0.01'f32
+  assert abs(tall.glyphs[0].pos.y - 40.0'f32) < 0.01'f32
+  assert abs(tall.glyphs[^1].pos.y - 90.0'f32) < 0.01'f32
+
   # let boldId = renderer.addFontFace("assets/dontuse/fonts/DejaVuSansMono-Bold.ttf")
   # let obliqueId = renderer.addFontFace("assets/dontuse/fonts/DejaVuSansMono-Oblique.ttf")
   # assert boldId >= 0 and obliqueId >= 0
