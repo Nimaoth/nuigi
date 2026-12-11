@@ -1122,12 +1122,37 @@ proc dropdown*(b: var UiBuilder, options: openArray[string], selected: var int,
 
   changed
 
+type ScrollStorage = ref object of UiNodeStorageData
+  scrollOffset: float
+  scrollVelocity: float
+  scrollRemaining: float
+
+proc cancelScrollAnimation(storage: ScrollStorage) =
+  storage.scrollVelocity = 0.0
+  storage.scrollRemaining = 0.0
+
+proc animateScroll(storage: ScrollStorage, frameTime: float32) =
+  const frequency = 40.0
+  let decay = exp(-frequency * frameTime.float)
+  let transition = frequency * storage.scrollRemaining - storage.scrollVelocity
+  let remaining =
+    (storage.scrollRemaining + transition * frameTime.float) * decay
+  storage.scrollVelocity =
+    (storage.scrollVelocity + frequency * transition * frameTime.float) * decay
+  storage.scrollOffset += storage.scrollRemaining - remaining
+  storage.scrollRemaining = remaining
+  if abs(remaining) < 0.01 and abs(storage.scrollVelocity) < 0.5:
+    storage.scrollOffset += remaining
+    storage.cancelScrollAnimation()
+
 proc scrollBoxDeferred(b: var UiBuilder, nodeIdx: int, rawData: int) =
   prof("scrollBoxDeferred")
   if rawData == 0:
     return
 
   let scrollOffset = cast[ptr float](rawData)
+  let storage = cast[ScrollStorage](nodeStorageGet(b, b.nodes[nodeIdx].addr))
+  assert storage != nil
 
   let scrollSpeed =
     if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 28.0'f32
@@ -1156,11 +1181,38 @@ proc scrollBoxDeferred(b: var UiBuilder, nodeIdx: int, rawData: int) =
     if scrollRange > 0.0'f32:
       let viewportHovered = b.previousOutput.scrolledId == b.nodes[nodeIdx].id
       let dragScroll = b.middleDragScroll.y
-      if viewportHovered and (abs(b.frameCtx.input.wheel.y) > 0.0001'f32 or dragScroll != 0.0'f32):
-        scrollOffset[] += (b.frameCtx.input.wheel.y * scrollSpeed - dragScroll).float
+      if viewportHovered:
+        let wheelY = b.frameCtx.input.wheel.y
+        if abs(wheelY) > 0.0001'f32:
+          let wheelDelta = (wheelY * scrollSpeed).float
+          if b.backendType == UiBackendType.Terminal:
+            scrollOffset[] += wheelDelta
+            storage.cancelScrollAnimation()
+          else:
+            if wheelDelta * storage.scrollRemaining < 0.0:
+              storage.cancelScrollAnimation()
+            storage.scrollRemaining += wheelDelta
+        if dragScroll != 0.0'f32:
+          scrollOffset[] -= dragScroll.float
+          storage.cancelScrollAnimation()
 
     let minOffset = -scrollRange
-    scrollOffset[] = clamp(scrollOffset[].floor, minOffset.float, 0.0)
+    if scrollRange <= 0.0'f32:
+      scrollOffset[] = 0.0
+      storage.cancelScrollAnimation()
+    else:
+      let boundedOffset =
+        if b.backendType == UiBackendType.Terminal: scrollOffset[].floor
+        else: scrollOffset[]
+      scrollOffset[] = clamp(boundedOffset, minOffset.float, 0.0)
+      let targetOffset = clamp(
+        scrollOffset[] + storage.scrollRemaining, minOffset.float, 0.0)
+      storage.scrollRemaining = targetOffset - scrollOffset[]
+      if b.backendType != UiBackendType.Terminal:
+        storage.animateScroll(max(0.0'f32, b.frameCtx.animationTick))
+      if storage.scrollRemaining != 0.0 or storage.scrollVelocity != 0.0:
+        b.anythingAnimating = true
+      scrollOffset[] = clamp(scrollOffset[], minOffset.float, 0.0)
     contentNode.pos.y = scrollOffset[].float32
 
     if scrollRange > 0.0'f32 and viewportHeight > 0.0'f32:
@@ -1193,6 +1245,7 @@ proc scrollBoxDeferred(b: var UiBuilder, nodeIdx: int, rawData: int) =
         b.wasHeld(trackIdx, includeChildren = true)
 
       if draggingThumb or clickedTrack:
+        storage.cancelScrollAnimation()
         let viewportId = b.nodes[viewportIdx].id
         let viewportPos = b.absoluteNodePosPrev(viewportId, viewportIdx)
         let pointerNorm =
@@ -1202,9 +1255,6 @@ proc scrollBoxDeferred(b: var UiBuilder, nodeIdx: int, rawData: int) =
             clamp((b.frameCtx.input.mouse.y - viewportPos.y - thumbHeight * 0.5'f32) / travel, 0.0'f32, 1.0'f32)
         scrollOffset[] = (-pointerNorm * scrollRange).float.floor
         contentNode.pos.y = scrollOffset[].float32
-
-type ScrollStorage = ref object of UiNodeStorageData
-  scrollOffset: float
 
 proc getOrCreateScrollStorage(b: var UiBuilder, node: ptr UiNode): ScrollStorage =
   let existing = nodeStorageGet(b, node)
