@@ -754,6 +754,14 @@ proc requestTreeTableExpand*(b: var UiBuilder, cursor: TreeCursor): bool {.raise
       return true
   return false
 
+proc requestTreeTableToggle*(b: var UiBuilder, cursor: TreeCursor): bool {.raises: [].} =
+  ## Queues an expand/collapse toggle on the nearest tree table owning the current deferred row.
+  for storage in b.nodeStorageParents():
+    if storage of TreeTable:
+      TreeTable(storage).pendingToggleCursor = cursor.clone()
+      return true
+  return false
+
 proc ensureNodes(e: var TreeTable) =
   ## Seeds expanded-node storage with only the root on first use.
   if e.initialized:
