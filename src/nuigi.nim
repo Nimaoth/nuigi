@@ -110,6 +110,9 @@ type
       ## Node's animation should be delayed until after the current frame's layout and rendering.
     SnapCustomVertices
       ## Snap the origin of local custom meshes to pixels under translation-only transforms.
+    SnapRect
+      ## Snap the background and border rect of square-cornered nodes to whole screen pixels
+      ## under translation-only transforms.
 
   UiTraceMode* = enum
     ## Controls which nodes have their events recorded in `UiBuilder.eventTraces`.
@@ -4934,6 +4937,18 @@ proc pushMeshRenderCommand(b: var UiBuilder, layerIndex: int32,
       return
   b.pushRenderCommand(layerIndex, command, clipStack)
 
+proc snapRectToPixels(transform: UiAffine2, pos, size: Vec2): tuple[pos, size: Vec2] =
+  ## Aligns an untransformed-scale rect to whole screen pixels, like glyphs are.
+  const epsilon = 1e-5'f32
+  if abs(transform.m00 - 1.0'f32) > epsilon or abs(transform.m11 - 1.0'f32) > epsilon or
+      abs(transform.m01) > epsilon or abs(transform.m10) > epsilon:
+    return (pos, size)
+  let screenPos = vec2(pos.x + transform.tx, pos.y + transform.ty)
+  let screenEnd = screenPos + size
+  let snappedPos = vec2(round(screenPos.x), round(screenPos.y))
+  let snappedEnd = vec2(round(screenEnd.x), round(screenEnd.y))
+  return (pos + (snappedPos - screenPos), snappedEnd - snappedPos)
+
 proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedLayoutIndex: int32, clipStack: var seq[UiClipRect], transformStack: var seq[UiAffine2]) =
   prof("buildMeshRenderCommands")
   if clipStack.len > 0 and clipStack[^1].isEmpty:
@@ -4987,11 +5002,15 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
     return
 
   if FillBackground in n.flags and nodeStyle.fillColor.a > 0:
+    let squareCorners = SnapRect in n.flags and not nodeStyle[].hasPerCornerRadii and
+      nodeStyle.cornerRadius <= 0.0'f32
+    let (fillPos, fillSize) = if squareCorners: snapRectToPixels(transform, absPos, absSize)
+      else: (absPos, absSize)
     let (vertexData, vertexCount) = if nodeStyle[].hasPerCornerRadii:
-      buildRectFillVertices(b.frame.arena, absPos, absSize, nodeStyle.fillColor,
+      buildRectFillVertices(b.frame.arena, fillPos, fillSize, nodeStyle.fillColor,
         nodeStyle.cornerRadii, b.antialiasMeshWidth)
     else:
-      buildRectFillVertices(b.frame.arena, absPos, absSize, nodeStyle.fillColor,
+      buildRectFillVertices(b.frame.arena, fillPos, fillSize, nodeStyle.fillColor,
         nodeStyle.cornerRadius, b.antialiasMeshWidth)
     if not transform.isIdentity():
       for n in 0..<vertexCount:
@@ -5114,12 +5133,16 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
     ), clipStack)
 
   block:
+    let squareCorners = SnapRect in n.flags and not nodeStyle[].hasPerCornerRadii and
+      nodeStyle.cornerRadius <= 0.0'f32
+    let (strokePos, strokeSize) = if squareCorners: snapRectToPixels(transform, absPos, absSize)
+      else: (absPos, absSize)
     let (vertexData, vertexCount) = if nodeStyle[].hasPerCornerRadii or nodeStyle[].hasPerSideBorderWidths or nodeStyle[].hasPerSideBorderColors:
-      buildRectStrokeVertices(b.frame.arena, absPos, absSize,
+      buildRectStrokeVertices(b.frame.arena, strokePos, strokeSize,
         nodeStyle[].resolvedBorderColors, nodeStyle[].resolvedCornerRadii,
         nodeStyle[].resolvedBorderWidths, b.antialiasMeshWidth)
     else:
-      buildRectStrokeVertices(b.frame.arena, absPos, absSize, nodeStyle[].borderColor,
+      buildRectStrokeVertices(b.frame.arena, strokePos, strokeSize, nodeStyle[].borderColor,
         nodeStyle[].cornerRadius, nodeStyle[].borderWidth, b.antialiasMeshWidth)
     if not transform.isIdentity():
       for n in 0..<vertexCount:
@@ -6732,6 +6755,15 @@ proc maskChildren*(b: var UiBuilder): var UiBuilder {.discardable.} =
 proc scrollable*(b: var UiBuilder): var UiBuilder {.discardable.} =
   ## Current node should react to scroll events.
   b.currentNode.flags.incl Scrollable
+  b
+
+proc snapRect*(b: var UiBuilder, value = true): var UiBuilder {.discardable.} =
+  ## Snap the current node's background and border to whole screen pixels, like text glyphs.
+  ## Only applies to square corners and translation-only transforms.
+  if value:
+    b.currentNode.flags.incl SnapRect
+  else:
+    b.currentNode.flags.excl SnapRect
   b
 
 proc customRenderCommands*(b: var UiBuilder, commands: ArrayView[UiRenderCommand]): var UiBuilder {.discardable.} =
