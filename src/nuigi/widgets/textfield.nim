@@ -946,9 +946,19 @@ proc textBox*(b: var UiBuilder, text: var string, hint: string = "",
     storage.boxFocused = b.isFocused()
     storage.boxLineHeight = lineHeight
 
+    # Fit-height boxes need their line count before deferred layout so enclosing virtual lists measure the right height.
+    var fitHeight = lineHeight
+    if storage.boxFitY:
+      let fitStyle = if text.len == 0 and wrap and hint.len > 0:
+        b.themeTextStyle(UiStyleIndexTextFieldHintText)[] else: textStyle
+      let fitText = if text.len == 0 and wrap and hint.len > 0: hint else: text
+      let fitWidth = if TextBoxFillX in flags and storage.boxViewportWidth > 0.0'f32:
+        storage.boxViewportWidth else: viewportWidth
+      fitHeight = max(1, b.textBoxVisualLines(fitText, wrap, fitWidth, fitStyle).len).float32 * lineHeight
+
     b.node:
       b.debugName("textbox-viewport")
-      discard b.height(if storage.boxFitY: lineHeight else: viewportHeight).maskChildren()
+      discard b.height(if storage.boxFitY: fitHeight else: viewportHeight).maskChildren()
       if TextBoxFillX in flags:
         discard b.fillX()
       else:
