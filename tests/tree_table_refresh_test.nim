@@ -326,6 +326,158 @@ proc testExpandNodeIsIdempotent() =
   require(treeTable.nodes[treeTable.rootNode].totalChildren == visibleCount,
     "expanding an expanded node should not change visible totals")
 
+proc testExpansionStateRoundTrips() =
+  let leaf = MutableNode(key: "leaf")
+  let branch = MutableNode(key: "branch", children: @[leaf])
+  let root = MutableNode(key: "root", children: @[branch])
+  let mutableTree = MutableTree()
+  let rootCursor = newCursor(root, mutableTree)
+  let branchCursor = rootCursor.childCursor(0)
+  let leafCursor = branchCursor.childCursor(0)
+  var treeTable = newTreeTable(rootCursor)
+  treeTable.toggleNode(rootCursor)
+  treeTable.toggleNode(branchCursor)
+  treeTable.toggleNode(leafCursor)
+
+  let state = treeTable.expansionState()
+  require(state.len == 2, "expansion state should omit the always-expanded root")
+  require(state[0].parentKey == "root" and state[0].key == "branch",
+    "state should identify an expanded edge by stable parent and child keys")
+  require(state[1].parentKey == "branch" and state[1].key == "leaf",
+    "state should retain nested expansion edges")
+
+  var restored = newTreeTable(rootCursor)
+  restored.restoreExpansionState(state)
+  require(restored.expandedIndex("branch") >= 0,
+    "restoring state should expand its top-level branch")
+  require(restored.expandedIndex("leaf") >= 0,
+    "restoring state should expand nested descendants")
+
+proc testMissingExpandedSubtreeReturns() =
+  let leaf = MutableNode(key: "leaf")
+  let branch = MutableNode(key: "branch", children: @[leaf])
+  let root = MutableNode(key: "root", children: @[branch])
+  let rootCursor = newCursor(root, MutableTree())
+  let branchCursor = rootCursor.childCursor(0)
+  let leafCursor = branchCursor.childCursor(0)
+  var treeTable = newTreeTable(rootCursor)
+  treeTable.toggleNode(rootCursor)
+  treeTable.toggleNode(branchCursor)
+  treeTable.toggleNode(leafCursor)
+
+  root.children.setLen(0)
+  treeTable.renderedCursors.setLen(0)
+  treeTable.refreshRenderedNode(rootCursor)
+  require(treeTable.expandedIndex("branch") < 0,
+    "a missing branch should leave the active expansion topology")
+  require(treeTable.expansionState().len == 2,
+    "missing branch and descendants should remain remembered")
+
+  branch.children.setLen(0)
+  root.children.add(branch)
+  treeTable.refreshRenderedNode(rootCursor)
+  require(treeTable.expandedIndex("branch") >= 0,
+    "a returning branch should restore its own expansion")
+  require(treeTable.expandedIndex("leaf") < 0,
+    "an async-empty child list should not create a nonexistent row")
+  require(treeTable.expansionState().len == 2,
+    "nested expansion should remain remembered while children are empty")
+
+  branch.children.add(leaf)
+  treeTable.renderedCursors = @[branchCursor]
+  treeTable.refreshRenderedNodes()
+  require(treeTable.expandedIndex("leaf") >= 0,
+    "nested expansion should restore when asynchronously loaded children return")
+
+proc testExplicitCollapseDoesNotRestoreCollapsedKey() =
+  let leaf = MutableNode(key: "leaf")
+  let branch = MutableNode(key: "branch", children: @[leaf])
+  let root = MutableNode(key: "root", children: @[branch])
+  let rootCursor = newCursor(root, MutableTree())
+  let branchCursor = rootCursor.childCursor(0)
+  let leafCursor = branchCursor.childCursor(0)
+  var treeTable = newTreeTable(rootCursor)
+  treeTable.toggleNode(rootCursor)
+  treeTable.toggleNode(branchCursor)
+  treeTable.toggleNode(leafCursor)
+
+  treeTable.toggleNode(branchCursor)
+  require(treeTable.expandedIndex("branch") < 0,
+    "explicit collapse should remove the branch expansion")
+  let collapsedState = treeTable.expansionState()
+  require(collapsedState.len == 1 and collapsedState[0].key == "leaf",
+    "explicit collapse may preserve descendants without preserving its own key")
+  treeTable.renderedCursors.setLen(0)
+  treeTable.refreshRenderedNodes()
+  require(treeTable.expandedIndex("branch") < 0,
+    "a remembered descendant must not auto-expand its explicitly collapsed parent")
+
+  treeTable.toggleNode(branchCursor)
+  require(treeTable.expandedIndex("branch") >= 0 and
+      treeTable.expandedIndex("leaf") >= 0,
+    "manually expanding the branch again should restore remembered descendants")
+
+  treeTable.collapseAll()
+  require(treeTable.expansionState().len == 0,
+    "collapseAll should clear active and remembered expansion entries")
+
+proc testExternalExpansionStateSurvivesWidgetRecreation() =
+  let leaf = MutableNode(key: "leaf")
+  let branch = MutableNode(key: "branch", children: @[leaf])
+  let root = MutableNode(key: "root", children: @[branch])
+  let rootCursor = newCursor(root, MutableTree())
+  let branchCursor = rootCursor.childCursor(0)
+  let leafCursor = branchCursor.childCursor(0)
+  var original = newTreeTable(rootCursor)
+  original.toggleNode(rootCursor)
+  original.toggleNode(branchCursor)
+  original.toggleNode(leafCursor)
+  var externallyOwnedState = original.expansionState()
+
+  # A fresh storage instance models a changed UI node id or an omitted frame.
+  let recreated = newTreeTable(rootCursor)
+  recreated.restoreExpansionState(externallyOwnedState)
+  require(recreated.expandedIndex("branch") >= 0 and
+      recreated.expandedIndex("leaf") >= 0,
+    "caller-owned state should hydrate a recreated tree-table instance")
+
+  externallyOwnedState.setLen(1)
+  recreated.restoreExpansionState(externallyOwnedState)
+  require(recreated.expandedIndex("branch") >= 0 and
+      recreated.expandedIndex("leaf") < 0,
+    "restoring externally changed state should remove omitted expansion entries")
+
+proc testRootCollapseStatePersistsUnlessHidden() =
+  let branch = MutableNode(key: "branch", children: @[MutableNode(key: "leaf")])
+  let root = MutableNode(key: "root", children: @[branch])
+  let rootCursor = newCursor(root, MutableTree())
+  let branchCursor = rootCursor.childCursor(0)
+  var treeTable = newTreeTable(rootCursor)
+  treeTable.toggleNode(rootCursor)
+  treeTable.toggleNode(branchCursor)
+  treeTable.toggleNode(rootCursor)
+
+  let collapsedState = treeTable.expansionState()
+  require(treeTable.rootNode < 0 and collapsedState.len == 2,
+    "collapsing root should persist its collapsed marker and descendant expansions")
+  require(collapsedState[0].parentKey.len == 0 and
+      collapsedState[0].key == "root" and collapsedState[0].index < 0,
+    "root collapse should use a distinct sentinel entry")
+
+  var restored = newTreeTable(rootCursor)
+  restored.restoreExpansionState(collapsedState)
+  require(restored.rootNode < 0,
+    "restoring ordinary tree state should keep the root collapsed")
+  restored.toggleNode(rootCursor)
+  require(restored.expandedIndex("branch") >= 0,
+    "expanding the restored root should recover remembered descendants")
+
+  var hidden = newTreeTable(rootCursor)
+  hidden.hideRoot = true
+  hidden.restoreExpansionState(collapsedState)
+  require(hidden.rootNode >= 0 and hidden.expansionState().len == 1,
+    "hidden-root mode should force expansion while retaining child state")
+
 proc testHiddenRootRemainsExpanded() =
   let root = MutableNode(key: "root", children: @[
     MutableNode(key: "first"),
@@ -361,6 +513,11 @@ proc runTests() =
   testSharedParentChainsResolveExpandedEdgesOnce()
   testIncrementalExpandAllCompletesAcrossBudgets()
   testExpandNodeIsIdempotent()
+  testExpansionStateRoundTrips()
+  testMissingExpandedSubtreeReturns()
+  testExplicitCollapseDoesNotRestoreCollapsedKey()
+  testExternalExpansionStateSurvivesWidgetRecreation()
+  testRootCollapseStatePersistsUnlessHidden()
   testHiddenRootRemainsExpanded()
   runTreeTableSeekTests()
   debugLog("tree table refresh tests succeeded")

@@ -22,6 +22,11 @@ type
     index*: int
     path*: seq[int]
 
+  TreeTableExpansionEntry* = object
+    parentKey*: string
+    key*: string
+    index*: int
+
   # A cached expanded node. Active nodes form an intrinsic tree through stable
   # slot indices; removed nodes leave reusable free-list slots.
   ExpandedNode* = object
@@ -48,6 +53,9 @@ type
     freeNode: int
     expandedCount*: int
     nodeByKey: Table[string, int]
+    rememberedExpansions: seq[TreeTableExpansionEntry]
+    rememberedParentCounts: Table[string, int]
+    lastExternalExpansionState: seq[TreeTableExpansionEntry]
     initialized*: bool
     pendingToggleCursor*: TreeCursor
     pendingExpandCursor: TreeCursor
@@ -232,6 +240,8 @@ proc newTreeTable*(cursor: TreeCursor): TreeTable =
   ## Creates tree-table storage with its required cursors and row renderer initialized.
   result = TreeTable(
     cursor: cursor,
+    rootNode: -1,
+    freeNode: -1,
     walkCursor: emptyTreeCursor(),
     rowRenderer: emptyTreeTableRowRenderer,
     listStorage: nil,
@@ -318,6 +328,24 @@ method resolveChild*(c: TreeCursor, child: TreeCursor): TreeCursor {.base, gcsaf
 
   while true:
     if current.cursorKey() == childKey:
+      return current
+    if not current.moveNext():
+      return nil
+
+method resolveChildKey*(c: TreeCursor, key: string, indexHint: int): TreeCursor {.base, gcsafe, raises: [].} =
+  ## Resolves a child by stable key, using its previous index as a fast hint.
+  prof("resolveChildKey")
+  var current = c.clone()
+  if not current.enterChild():
+    return nil
+
+  if indexHint > 0:
+    var hinted = current.clone()
+    if hinted.moveNext(indexHint) and hinted.cursorKey() == key:
+      return hinted
+
+  while true:
+    if current.cursorKey() == key:
       return current
     if not current.moveNext():
       return nil
@@ -413,6 +441,8 @@ proc initializeTopology(e: TreeTable) =
   e.initialized = true
   e.nodes.setLen(0)
   e.nodeByKey = initTable[string, int]()
+  e.rememberedExpansions.setLen(0)
+  e.rememberedParentCounts = initTable[string, int]()
   e.rootNode = -1
   e.freeNode = -1
   e.expandedCount = 0
@@ -512,29 +542,158 @@ proc findExpandedNode(e: TreeTable, key: string): int =
   prof("findExpandedNode")
   if e.nodeByKey.hasKey(key): e.nodeByKey.getOrQuit(key) else: -1
 
+proc findRememberedExpansion(e: TreeTable, parentKey, key: string): int =
+  for index in 0 ..< e.rememberedExpansions.len:
+    let entry = e.rememberedExpansions[index]
+    if entry.parentKey == parentKey and entry.key == key:
+      return index
+  return -1
+
+proc rememberExpansion(e: TreeTable, entry: TreeTableExpansionEntry) =
+  let index = e.findRememberedExpansion(entry.parentKey, entry.key)
+  if index >= 0:
+    e.rememberedExpansions[index] = entry
+  else:
+    e.rememberedExpansions.add(entry)
+    e.rememberedParentCounts[entry.parentKey] =
+      e.rememberedParentCounts.getOrDefault(entry.parentKey, 0) + 1
+
+proc forgetExpansion(e: TreeTable, parentKey, key: string) =
+  let index = e.findRememberedExpansion(parentKey, key)
+  if index >= 0:
+    e.rememberedExpansions.delete(index)
+    let remaining = e.rememberedParentCounts.getOrDefault(parentKey, 0) - 1
+    if remaining <= 0:
+      e.rememberedParentCounts.del(parentKey)
+    else:
+      e.rememberedParentCounts[parentKey] = remaining
+
+proc rememberExpandedSubtree(e: TreeTable, nodeIndex: int, includeRoot: bool) =
+  ## Preserves expansion edges before their source subtree becomes unavailable.
+  var stack = @[nodeIndex]
+  while stack.len > 0:
+    let currentIndex = stack.pop()
+    let node = e.nodes[currentIndex]
+    if currentIndex != e.rootNode and (includeRoot or currentIndex != nodeIndex):
+      let parentKey = e.nodes[node.parent].cursor.cursorKey()
+      e.rememberExpansion(TreeTableExpansionEntry(
+        parentKey: parentKey,
+        key: node.cursor.cursorKey(),
+        index: node.childIndex))
+    var childIndex = node.firstChild
+    while childIndex >= 0:
+      stack.add(childIndex)
+      childIndex = e.nodes[childIndex].nextSibling
+
+proc restoreRememberedChildren(e: TreeTable, parentIndex: int): seq[int] =
+  ## Reattaches only remembered direct children that have returned to the source.
+  let parentCursor = e.nodes[parentIndex].cursor.clone()
+  let parentKey = parentCursor.cursorKey()
+  if not e.rememberedParentCounts.hasKey(parentKey):
+    return
+  var index = 0
+  while index < e.rememberedExpansions.len:
+    let entry = e.rememberedExpansions[index]
+    if entry.parentKey != parentKey:
+      inc index
+      continue
+    let resolved = parentCursor.resolveChildKey(entry.key, entry.index)
+    if resolved == nil:
+      inc index
+      continue
+    if e.findExpandedNode(entry.key) < 0:
+      result.add(e.addExpandedNode(resolved, parentIndex))
+    else:
+      let expandedIndex = e.findExpandedNode(entry.key)
+      if expandedIndex >= 0:
+        e.nodes[expandedIndex].childIndex = resolved.index
+        e.nodes[expandedIndex].cursor = resolved
+    e.forgetExpansion(parentKey, entry.key)
+
 proc refreshNode(e: TreeTable, cursor: TreeCursor): int =
-  ## Refreshes one expanded node and reconciles its expanded direct children.
+  ## Refreshes one expanded node and restores any newly available saved descendants.
   prof("refreshNode")
   let nodeIndex = e.findExpandedNode(cursor.cursorKey())
   if nodeIndex < 0:
     return -1
 
-  e.updateExpandedCursor(nodeIndex, cursor.clone())
-  e.nodes[nodeIndex].childCount = cursor.childCount()
-  var expandedChildIndex = e.nodes[nodeIndex].firstChild
-  while expandedChildIndex >= 0:
-    let nextExpandedChild = e.nodes[expandedChildIndex].nextSibling
-    let resolved = cursor.resolveChild(e.nodes[expandedChildIndex].cursor)
-    if resolved == nil:
-      e.removeExpandedSubtree(expandedChildIndex)
-    else:
-      let oldChildIndex = e.nodes[expandedChildIndex].childIndex
-      e.updateExpandedCursor(expandedChildIndex, resolved)
-      if e.nodes[expandedChildIndex].childIndex != oldChildIndex:
-        e.unlinkNode(expandedChildIndex)
-        e.linkChild(nodeIndex, expandedChildIndex)
-    expandedChildIndex = nextExpandedChild
+  var pending = @[nodeIndex]
+  while pending.len > 0:
+    let currentIndex = pending.pop()
+    if currentIndex < 0 or currentIndex >= e.nodes.len or
+        e.nodes[currentIndex].cursor == nil:
+      continue
+    let currentCursor = if currentIndex == nodeIndex: cursor.clone()
+      else: e.nodes[currentIndex].cursor.clone()
+    e.updateExpandedCursor(currentIndex, currentCursor)
+    e.nodes[currentIndex].childCount = currentCursor.childCount()
+    var expandedChildIndex = e.nodes[currentIndex].firstChild
+    while expandedChildIndex >= 0:
+      let nextExpandedChild = e.nodes[expandedChildIndex].nextSibling
+      let resolved = currentCursor.resolveChild(e.nodes[expandedChildIndex].cursor)
+      if resolved == nil:
+        e.rememberExpandedSubtree(expandedChildIndex, includeRoot = true)
+        e.removeExpandedSubtree(expandedChildIndex)
+      else:
+        let oldChildIndex = e.nodes[expandedChildIndex].childIndex
+        e.updateExpandedCursor(expandedChildIndex, resolved)
+        if e.nodes[expandedChildIndex].childIndex != oldChildIndex:
+          e.unlinkNode(expandedChildIndex)
+          e.linkChild(currentIndex, expandedChildIndex)
+      expandedChildIndex = nextExpandedChild
+    for restoredIndex in e.restoreRememberedChildren(currentIndex):
+      pending.add(restoredIndex)
   return nodeIndex
+
+proc expansionState*(e: TreeTable): seq[TreeTableExpansionEntry] =
+  ## Returns active and temporarily missing expansion edges in tree order.
+  if not e.initialized:
+    return
+  var seenKeys = initTable[string, bool]()
+  if e.rootNode < 0 and not e.hideRoot:
+    result.add(TreeTableExpansionEntry(
+      parentKey: "",
+      key: e.cursor.cursorKey(),
+      index: -1))
+    seenKeys[e.cursor.cursorKey()] = true
+  if e.rootNode >= 0:
+    for nodeIndex in e.expandedSubtree(e.rootNode):
+      let node = e.nodes[nodeIndex]
+      let parentKey = e.nodes[node.parent].cursor.cursorKey()
+      result.add(TreeTableExpansionEntry(
+        parentKey: parentKey,
+        key: node.cursor.cursorKey(),
+        index: node.childIndex))
+      seenKeys[node.cursor.cursorKey()] = true
+  for entry in e.rememberedExpansions:
+    if not seenKeys.hasKey(entry.key):
+      result.add(entry)
+      seenKeys[entry.key] = true
+
+proc sameExpansionState(a, b: openArray[TreeTableExpansionEntry]): bool =
+  if a.len != b.len:
+    return false
+  for index in 0 ..< a.len:
+    if a[index].parentKey != b[index].parentKey or
+        a[index].key != b[index].key or a[index].index != b[index].index:
+      return false
+  return true
+
+proc restoreExpansionState*(e: TreeTable, state: openArray[TreeTableExpansionEntry]) =
+  ## Replaces expansion state and restores every currently resolvable edge.
+  e.initializeTopology()
+  e.rememberedExpansions.setLen(0)
+  var rootCollapsed = false
+  for entry in state:
+    if entry.parentKey.len == 0 and entry.index < 0 and
+        entry.key == e.cursor.cursorKey():
+      rootCollapsed = true
+    else:
+      e.rememberExpansion(entry)
+  if not rootCollapsed or e.hideRoot:
+    discard e.addExpandedNode(e.cursor, -1)
+    discard e.refreshNode(e.cursor.clone())
+  e.recomputeTotals()
 
 proc refreshRenderedNode*(e: TreeTable, cursor: TreeCursor) =
   ## Refreshes cached expansion bookkeeping for one row rendered this frame.
@@ -542,11 +701,14 @@ proc refreshRenderedNode*(e: TreeTable, cursor: TreeCursor) =
   discard e.refreshNode(cursor)
   e.recomputeTotals()
 
-proc refreshRenderedNodes*(e: TreeTable) =
+proc refreshRenderedNodes*(e: TreeTable, rootAlreadyRefreshed = false) =
   ## Validates retained visible cursors and their ancestors without scanning
   ## unrelated branches.
   prof("refreshRenderedNodes")
   var refreshedIndexes = initTable[string, int]()
+  if rootAlreadyRefreshed and e.rootNode >= 0:
+    let rootKey = e.nodes[e.rootNode].cursor.cursorKey()
+    refreshedIndexes[rootKey] = e.rootNode
   for renderedIndex in 0 ..< e.renderedCursors.len:
     let renderedCursor = e.renderedCursors[renderedIndex]
     var chain: seq[TreeCursor] = @[]
@@ -709,17 +871,31 @@ proc toggleNode*(e: var TreeTable, cursor: TreeCursor) =
   let key = cursorKey(cursor)
   let idx = e.findExpandedNode(key)
   if idx >= 0:
+    let parentKey = if e.nodes[idx].parent >= 0:
+      e.nodes[e.nodes[idx].parent].cursor.cursorKey()
+    else:
+      ""
+    e.forgetExpansion(parentKey, key)
+    e.rememberExpandedSubtree(idx, includeRoot = false)
     e.removeExpandedSubtree(idx)
   else:
     var parentIndex = -1
+    var resolvedCursor = cursor.clone()
+    var parentKey = ""
     if cursor.path.len > 0:
       var parentCursor = cursor.clone()
       if not parentCursor.exitChild():
         return
+      parentKey = parentCursor.cursorKey()
       parentIndex = e.findExpandedNode(parentCursor.cursorKey())
       if parentIndex < 0:
         return
-    discard e.addExpandedNode(cursor, parentIndex)
+      resolvedCursor = parentCursor.resolveChild(cursor)
+      if resolvedCursor == nil:
+        return
+    e.forgetExpansion(parentKey, key)
+    let expandedIndex = e.addExpandedNode(resolvedCursor, parentIndex)
+    discard e.refreshNode(e.nodes[expandedIndex].cursor.clone())
   e.recomputeTotals()
 
 proc expandNode*(e: TreeTable, cursor: TreeCursor) =
@@ -743,7 +919,9 @@ proc expandNode*(e: TreeTable, cursor: TreeCursor) =
     resolvedCursor = parentCursor.resolveChild(cursor)
     if resolvedCursor == nil:
       return
-  discard e.addExpandedNode(resolvedCursor, parentIndex)
+    e.forgetExpansion(parentCursor.cursorKey(), cursor.cursorKey())
+  let expandedIndex = e.addExpandedNode(resolvedCursor, parentIndex)
+  discard e.refreshNode(e.nodes[expandedIndex].cursor.clone())
   e.recomputeTotals()
 
 proc requestTreeTableExpand*(b: var UiBuilder, cursor: TreeCursor): bool {.raises: [].} =
@@ -781,6 +959,8 @@ proc collapseAll*(e: var TreeTable) =
   ## Collapses the tree back to the root while keeping storage initialized.
   e.expandAllWork.setLen(0)
   e.expandingAll = false
+  e.rememberedExpansions.setLen(0)
+  e.rememberedParentCounts = initTable[string, int]()
   if e.rootNode < 0:
     e.initializeTopology()
     discard e.addExpandedNode(e.cursor, -1)
@@ -864,31 +1044,32 @@ proc registerFocusTarget(b: var UiBuilder, e: TreeTable, cursor: TreeCursor): Ui
 
 proc nextVisibleCursor(e: TreeTable, cursor: TreeCursor): TreeCursor =
   ## Returns the next row in the same visible preorder used by Tab traversal.
-  result = cursor.clone()
-  if e.nodeIsExpanded(result, 0) and result.enterChild():
-    return
+  var current = cursor.clone()
+  if e.nodeIsExpanded(current, 0) and current.enterChild():
+    return current
   while true:
-    if result.moveNext():
-      return
-    if not result.exitChild():
+    if current.moveNext():
+      return current
+    if not current.exitChild():
       return nil
 
 proc previousVisibleCursor(e: TreeTable, cursor: TreeCursor): TreeCursor =
   ## Returns the previous row in the same visible preorder used by Tab traversal.
-  result = cursor.clone()
-  if not result.movePrev():
-    if result.exitChild():
-      if e.hideRoot and result.path.len == 0:
+  var current = cursor.clone()
+  if not current.movePrev():
+    if current.exitChild():
+      if e.hideRoot and current.path.len == 0:
         return nil
-      return
+      return current
     return nil
-  while e.nodeIsExpanded(result, 0):
-    var child = result.clone()
+  while e.nodeIsExpanded(current, 0):
+    var child = current.clone()
     if not child.enterChild():
       break
     while child.moveNext():
       discard
-    result = child
+    current = child
+  return current
 
 proc expandAll*(e: TreeTable) =
   ## Expands every non-leaf node and builds the linked topology in preorder.
@@ -1522,8 +1703,12 @@ proc treeTable*(b: var UiBuilder; cursor: TreeCursor, options: TreeTableOptions,
     ctx.focusCursorsInitialized = true
   if NodeStorageParent notin b.currentNode.flags:
     b.nodeStorageParent()
+  let rootChanged = ctx.initialized and ctx.cursor.cursorKey() != cursor.cursorKey()
+  let savedExpansion = if rootChanged: ctx.expansionState() else: @[]
   ctx.cursor = cursor
   ctx.hideRoot = options.hideRoot
+  if rootChanged:
+    ctx.restoreExpansionState(savedExpansion)
   ctx.walkCursor = cursor.clone()
   ctx.walkIndex = 0
   ctx.rowRenderer = rowRenderer
@@ -1561,7 +1746,8 @@ proc treeTable*(b: var UiBuilder; cursor: TreeCursor, options: TreeTableOptions,
       ctx.toggleNode(focusedCursor)
       b.anythingAnimating = true
 
-  ctx.refreshRenderedNodes()
+  discard ctx.refreshNode(ctx.cursor.clone())
+  ctx.refreshRenderedNodes(rootAlreadyRefreshed = true)
   ctx.renderedCursors.setLen(0)
 
   try:
@@ -1668,6 +1854,29 @@ proc treeTable*(b: var UiBuilder; cursor: TreeCursor, options: TreeTableOptions,
     treeTableColumnLayout,
     layoutUserData)
   b.popFocusScope()
+
+proc treeTable*(b: var UiBuilder; state: var seq[TreeTableExpansionEntry],
+    cursor: TreeCursor, options: TreeTableOptions, rowRenderer: TreeTableRowRenderer) =
+  ## Builds a tree table whose expansion state is owned by the caller.
+  var ctx = b.getOrCreateStorage(b.currentNode)
+  ctx.cursor = cursor
+  ctx.hideRoot = options.hideRoot
+  if not sameExpansionState(state, ctx.lastExternalExpansionState):
+    ctx.restoreExpansionState(state)
+  b.treeTable(cursor, options, rowRenderer)
+  state = ctx.expansionState()
+  ctx.lastExternalExpansionState.setLen(0)
+  for entry in state:
+    ctx.lastExternalExpansionState.add(entry)
+
+proc treeTable*(b: var UiBuilder; state: TreeTable, cursor: TreeCursor,
+    options: TreeTableOptions, rowRenderer: TreeTableRowRenderer) =
+  ## Builds using caller-owned TreeTable storage without serializing its state.
+  ## Retaining this ref also preserves pending requests and rendered cursors.
+  if state == nil:
+    return
+  b.nodeStorage(b.currentNode, state)
+  b.treeTable(cursor, options, rowRenderer)
 
 proc treeTable*(b: var UiBuilder; cursor: TreeCursor, columns: openArray[TableColumn], columnGap: float32, rowRenderer: TreeTableRowRenderer) =
   ## Builds a tree table with explicit column policies and column gap.

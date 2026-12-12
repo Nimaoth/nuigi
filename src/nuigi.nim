@@ -6329,7 +6329,7 @@ proc postProcessChildren*(b: var UiBuilder, idx: int): var UiBuilder {.discardab
 
     if customLayoutParent:
       let cl = b.frame.customLayouts[n.customLayoutIndex - 1]
-      doAssert cl.layoutProc != nil,
+      assert cl.layoutProc != nil,
         "Node has a custom layout slot without a layoutProc. " &
         "Flex/grid setters (alignItems, justifyContent, gaps, ...) require flexLayout()/gridLayout() on the node first."
       cl.layoutProc(b, idx, cl.userData)
