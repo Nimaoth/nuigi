@@ -762,6 +762,13 @@ proc requestTreeTableToggle*(b: var UiBuilder, cursor: TreeCursor): bool {.raise
       return true
   return false
 
+proc isTreeTableExpanded*(b: var UiBuilder, cursor: TreeCursor): bool {.raises: [].} =
+  ## Returns whether the cursor is expanded in the nearest tree table owning the current deferred row.
+  for storage in b.nodeStorageParents():
+    if storage of TreeTable:
+      return TreeTable(storage).nodeByKey.hasKey(cursor.cursorKey())
+  return false
+
 proc ensureNodes(e: var TreeTable) =
   ## Seeds expanded-node storage with only the root on first use.
   if e.initialized:
@@ -1073,7 +1080,15 @@ proc treeTableField*(b: var UiBuilder; e: var TreeTable, index: int) {.gcsafe.} 
   if isExpanded and targetCursor.enterChild():
     b.focusNavigationTarget(rowFocusId, NavRight, b.registerFocusTarget(e, targetCursor))
 
-  if b.wasClicked(includeChildren = true):
+  var focusInsideRow = false
+  if b.focusedNode != noneNodeId() and b.focusedNode != rowFocusId:
+    var idx = b.previousNodeIndex(b.focusedNode)
+    while idx >= 0 and idx < b.previousFrame.nodes.len:
+      if b.previousFrame.nodes[idx].id == rowNodeId:
+        focusInsideRow = true
+        break
+      idx = int(b.previousFrame.nodes[idx].parent)
+  if b.wasClicked(includeChildren = true) and not focusInsideRow:
     discard b.requestFocus(rowFocusId)
   if b.focusedNode == rowFocusId:
     discard b.focusHighlightDelayed(rowFocusId)
