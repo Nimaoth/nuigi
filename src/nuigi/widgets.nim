@@ -1071,15 +1071,12 @@ proc dropdown*(b: var UiBuilder, options: openArray[string], selected: var int,
               discard b.fitX().fitY().fillX()
               discard b.text(options[i])
               let wasHovered = b.wasHovered(b.stack[^1], includeChildren = true)
+              let isSelected = optIdx == selected
               discard b.fillBackground()
-              discard b.backgroundColor(if wasHovered:
-                b.themeStyle(UiStyleIndexMenuItemHover)[].fillColor
-              else:
-                b.themeStyle(UiStyleIndexMenuItem)[].fillColor)
-              if wasHovered:
-                b.ensureNodeText(b.currentNode).textColor = b.themeTextStyle(UiStyleIndexMenuItemHoverText)[].textColor
-              else:
-                b.ensureNodeText(b.currentNode).textColor = b.themeTextStyle(UiStyleIndexMenuItemText)[].textColor
+              discard b.backgroundColor(
+                b.themeStyle(menuItemStyleIndex(isSelected, wasHovered))[].fillColor)
+              b.ensureNodeText(b.currentNode).textColor =
+                b.themeTextStyle(menuItemTextStyleIndex(isSelected, wasHovered))[].textColor
               var request = default(UiSemanticRequest)
               var wasSelected = false
               while b.takeSemanticRequest(b.currentNode.id,

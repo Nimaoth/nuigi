@@ -1010,7 +1010,7 @@ proc treeTableField*(b: var UiBuilder; e: var TreeTable, index: int) {.gcsafe.} 
   let hovered = b.wasHovered(includeChildren = true)
   if e.highlightHoveredRow and hovered:
     let hoverBg = if e.hasCustomHoverColor: e.hoverColor
-      else: b.themeStyle(UiStyleIndexButtonHover)[].fillColor
+      else: b.themeStyle(UiStyleIndexMenuItemHover)[].fillColor
     discard b.fillBackground().backgroundColor(hoverBg)
 
   # current node is table row, each node created here is one column

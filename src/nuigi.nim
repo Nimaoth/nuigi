@@ -1306,6 +1306,8 @@ type
       ## Active view surface.
     UiStyleIndexHeaderActive
       ## Active view header.
+    UiStyleIndexMenuItemSelected
+      ## Menu/list item background while selected (stronger than `UiStyleIndexMenuItemHover`).
 
   UiTextStyleIndex* = enum
     ## Named theme text-style slots in `UiBuilder.themeTextStyles`. Like `UiStyleIndex`,
@@ -1403,10 +1405,24 @@ type
     UiStyleIndexTerminalAnsiBrightMagentaText
     UiStyleIndexTerminalAnsiBrightCyanText
     UiStyleIndexTerminalAnsiBrightWhiteText
+    UiStyleIndexMenuItemSelectedText
+      ## Menu/list item label while selected.
 
 const
   UiThemeStyleSlotCount* = int(UiStyleIndex.high)
   UiTextStyleCount* = int(UiTextStyleIndex.high)
+
+func menuItemStyleIndex*(selected, hovered: bool): UiStyleIndex =
+  ## Background style for a list/menu item. Selection wins over hover; an item
+  ## that is neither uses the transparent `UiStyleIndexMenuItem`.
+  if selected: UiStyleIndexMenuItemSelected
+  elif hovered: UiStyleIndexMenuItemHover
+  else: UiStyleIndexMenuItem
+
+func menuItemTextStyleIndex*(selected, hovered: bool): UiTextStyleIndex =
+  if selected: UiStyleIndexMenuItemSelectedText
+  elif hovered: UiStyleIndexMenuItemHoverText
+  else: UiStyleIndexMenuItemText
 
 proc accentVariation*(base: UiColor, hueShift: float32, brightness: float32): UiColor =
   ## Derive a color from `base` by rotating hue (`hueShift` in turns, 0..1)
@@ -2842,6 +2858,14 @@ proc initDefaultThemeStyles*(): seq[UiStyle] =
     paddingY: 2.0'f32,
     borderWidth: 0.0'f32,
     cornerRadius: 4.0'f32,
+    fillColor: graySurfaceHi,
+    borderColor: graySurfaceHi,
+  )
+  result[int(UiStyleIndexMenuItemSelected) - 1] = UiStyle(
+    paddingX: 4.0'f32,
+    paddingY: 2.0'f32,
+    borderWidth: 0.0'f32,
+    cornerRadius: 4.0'f32,
     fillColor: grayHover,
     borderColor: grayHover,
   )
@@ -3084,6 +3108,7 @@ proc initDefaultThemeTextStyles*(): seq[UiNodeText] =
   result[int(UiStyleIndexWarningText) - 1].textColor = accentWarm
   result[int(UiStyleIndexInfoText) - 1].textColor = UiColor(r: 0.3'f32, g: 0.7'f32, b: 1, a: 1)
   result[int(UiStyleIndexHintText) - 1].textColor = UiColor(r: 0.5'f32, g: 0.8'f32, b: 0.6'f32, a: 1)
+  result[int(UiStyleIndexMenuItemSelectedText) - 1] = result[int(UiStyleIndexMenuItemHoverText) - 1]
   for index in UiStyleIndexRainbow0Text .. UiStyleIndexRainbow9Text:
     result[index.int - 1].textColor = UiColor()
   let ansiColors = [
@@ -4906,6 +4931,12 @@ proc resolveCustomRenderCommand(b: var UiBuilder, cmd: UiRenderCommand,
     result.nodeIndex = idx.int32
   result.pos += contentOrigin
   result.pos2 += contentOrigin
+  if cmd.kind == CmdImage and SnapCustomVertices in b.frame.nodes[idx].flags and
+      abs(snapTransform.m00 - 1.0'f32) <= 1e-5'f32 and
+      abs(snapTransform.m11 - 1.0'f32) <= 1e-5'f32 and
+      abs(snapTransform.m01) <= 1e-5'f32 and abs(snapTransform.m10) <= 1e-5'f32:
+    let origin = snapTransform * result.pos
+    result.pos += vec2(round(origin.x), round(origin.y)) - origin
   if cmd.kind == CmdRawVertices and cmd.vertexCoordinatesLocal and
       cmd.vertexData != nil and cmd.vertexCount > 0:
     var snapOffset = vec2(0.0'f32)
