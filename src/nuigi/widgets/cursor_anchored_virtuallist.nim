@@ -92,9 +92,11 @@ proc getViewportPosition*(storage: UiCursorAnchoredListStorage): UiCursorListPos
 
 proc setViewportPosition*(storage: UiCursorAnchoredListStorage,
     cursor: UiListCursor, pixelOffset: float32) =
-  ## Replacing the anchor preserves pending wheel distance.
+  ## Replacing the anchor preserves pending wheel distance and invalidates the geometry
+  ## of the rows built for the previous anchor.
   storage.position.cursor = if cursor == nil: nil else: cursor.clone()
   storage.position.pixelOffset = pixelOffset
+  storage.renderedRows.setLen(0)
 
 proc cancelAnimation(storage: UiCursorAnchoredListStorage) =
   storage.scrollVelocity = 0
@@ -149,6 +151,16 @@ proc itemViewportTop*(storage: UiCursorAnchoredListStorage, key: uint64,
     let row = storage.renderedRows[i]
     if row.key == key:
       top = row.top
+      return true
+  false
+
+proc itemViewportHeight*(storage: UiCursorAnchoredListStorage, key: uint64,
+    height: var float32): bool =
+  ## Returns the last built height, including rows just outside the viewport.
+  for i in 0..<storage.renderedRows.len:
+    let row = storage.renderedRows[i]
+    if row.key == key:
+      height = row.height
       return true
   false
 
