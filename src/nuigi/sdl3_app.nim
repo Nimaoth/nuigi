@@ -51,6 +51,16 @@ proc arrangeSdl3TextLayout(text: openArray[char], fontId: UiFontId,
   gcsafeb:
     font[].arrangeText(text, fontSize, fontId, maxWidth, flags, layout)
 
+proc arrangeSdl3StyledText(text: openArray[char], fontId: UiFontId,
+    fontSize, maxWidth: float32, flags: UiTextFlags,
+    layout: UiTextLayoutOptions, runs: openArray[UiTextStyleRun],
+    sizeScale: float32): UiTextArrangement {.gcsafe, raises: [].} =
+  var font: ptr FontRender
+  assumeSyncBlock:
+    font = activeFontRender
+  gcsafeb:
+    font[].arrangeStyledText(text, fontSize, fontId, maxWidth, flags, layout, runs, sizeScale)
+
 proc meshSdl3Text(arrangement: UiTextArrangement, pos, offset: Vec2,
     color: UiColor, transform: UiAffine2, mode: UiTextRenderMode):
     tuple[data: ptr UncheckedArray[UiVertex], count: int, mode: UiTextRenderMode]
@@ -791,6 +801,7 @@ proc init*(app: var Sdl3App, config: Sdl3AppConfig,
     app.cacheLcdEnabled = FontRenderFlag.LcdSubpixel in app.fontRender.flags
     app.ui.textLcdEnabled = app.cacheLcdEnabled
     app.ui.measureTextLayout = arrangeSdl3TextLayout
+    app.ui.measureStyledText = arrangeSdl3StyledText
     app.ui.createCacheTextureFn = createAppCacheTexture
     app.ui.freeCacheTextureFn = freeAppCacheTexture
     app.ui.cacheTextureUserData = app.addr

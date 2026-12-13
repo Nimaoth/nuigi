@@ -1,4 +1,4 @@
-import std/[os, syncio, tables, unicode, strutils, math, hashes, assertions]
+import std/[os, syncio, tables, unicode, strutils, math, hashes, assertions, algorithm]
 import nuigi/debug/profiler, nuigi/core/[timer, vecmath]
 import nuigi/text/text, nuigi/rendering/mesh
 export text
@@ -1357,7 +1357,7 @@ proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
   var mode = mode
   if mode != UiTextRenderMode.Gray:
     if FontRenderFlag.LcdSubpixel notin r.flags or
-        not lcdPlacementOk(transform, screenOffset):
+        not lcdPlacementOk(transform, screenOffset) or arrangement.hasGlyphColors:
       mode = UiTextRenderMode.Gray
     else:
       for glyph in arrangement.glyphs:
@@ -1382,10 +1382,20 @@ proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
   # LCD vertices carry coverage scaled by the text alpha in RGB and the
   # scalar coverage times alpha in A; the straight RGB text color is supplied
   # per draw through blend constants instead.
-  let vertexColor = if mode == UiTextRenderMode.Gray: color
+  let baseVertexColor = if mode == UiTextRenderMode.Gray: color
     else: UiColor(r: color.a, g: color.a, b: color.a, a: color.a)
 
-  template emitGlyph(packed: ptr PackedChar, x0, y0: float32) =
+  template glyphSize(glyph: UiTextArrangementGlyph): int =
+    if glyph.fontSize > 0.0'f32: glyph.fontSize.int else: arrangement.fontSize.int
+
+  template glyphFlags(glyph: UiTextArrangementGlyph): UiTextFlags =
+    if glyph.fontSize > 0.0'f32: glyph.textFlags else: arrangement.textFlags
+
+  template emitGlyph(glyph: UiTextArrangementGlyph, packed: ptr PackedChar, x0, y0: float32) =
+    let vertexColor = if glyph.hasColor:
+      UiColor(r: glyph.color.r, g: glyph.color.g, b: glyph.color.b, a: glyph.color.a * color.a)
+    else:
+      baseVertexColor
     let x1 = x0 + (packed.xoff2 - packed.xoff)
     let y1 = y0 + (packed.yoff2 - packed.yoff)
     let uv0 = vec2(packed.x0.float32 * ipw, packed.y0.float32 * iph)
@@ -1413,11 +1423,13 @@ proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
     for glyph in arrangement.glyphs:
       let fontIndex = glyph.fontIndex.int
       let glyphIndex = FT_UInt(glyph.glyphIndex)
+      let gSize = glyphSize(glyph)
+      let gFlags = glyphFlags(glyph)
       let targetQuarterX = round((pos.x + glyph.pos.x + screenOffset.x) * glyphSubpixelPhases.float32).int
       let integerPenX = floor(targetQuarterX.float32 / glyphSubpixelPhases.float32).int
       let subpixelPhase = targetQuarterX - integerPenX * glyphSubpixelPhases
-      r.packFontGlyphOnDemand(fontIndex, glyphIndex, arrangement.fontSize.int, subpixelPhase, arrangement.textFlags, lcd = lcd)
-      let packed = r.getPackedGlyphPtr(fontIndex, glyphIndex, arrangement.fontSize.int, subpixelPhase, arrangement.textFlags, lcd = lcd)
+      r.packFontGlyphOnDemand(fontIndex, glyphIndex, gSize, subpixelPhase, gFlags, lcd = lcd)
+      let packed = r.getPackedGlyphPtr(fontIndex, glyphIndex, gSize, subpixelPhase, gFlags, lcd = lcd)
       if packed == nil:
         complete = false
         continue
@@ -1426,7 +1438,7 @@ proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
 
       let x0 = integerPenX.float32 - screenOffset.x + packed.xoff
       let y0 = round(pos.y + glyph.pos.y + screenOffset.y + packed.yoff) - screenOffset.y
-      emitGlyph(packed, x0, y0)
+      emitGlyph(glyph, packed, x0, y0)
 
   elif mode != UiTextRenderMode.Gray:
     # LCD without SubpixelPhasing: raster phase 0 only (no quarter-pixel
@@ -1435,8 +1447,10 @@ proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
     for glyph in arrangement.glyphs:
       let fontIndex = glyph.fontIndex.int
       let glyphIndex = FT_UInt(glyph.glyphIndex)
-      r.packFontGlyphOnDemand(fontIndex, glyphIndex, arrangement.fontSize.int, 0, arrangement.textFlags, lcd = true)
-      let packed = r.getPackedGlyphPtr(fontIndex, glyphIndex, arrangement.fontSize.int, 0, arrangement.textFlags, lcd = true)
+      let gSize = glyphSize(glyph)
+      let gFlags = glyphFlags(glyph)
+      r.packFontGlyphOnDemand(fontIndex, glyphIndex, gSize, 0, gFlags, lcd = true)
+      let packed = r.getPackedGlyphPtr(fontIndex, glyphIndex, gSize, 0, gFlags, lcd = true)
       if packed == nil:
         complete = false
         continue
@@ -1445,14 +1459,16 @@ proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
 
       let x0 = round(pos.x + glyph.pos.x + screenOffset.x + packed.xoff) - screenOffset.x
       let y0 = round(pos.y + glyph.pos.y + screenOffset.y + packed.yoff) - screenOffset.y
-      emitGlyph(packed, x0, y0)
+      emitGlyph(glyph, packed, x0, y0)
 
   elif FontRenderFlag.PixelSnapping in r.flags:
     for glyph in arrangement.glyphs:
       let fontIndex = glyph.fontIndex.int
       let glyphIndex = FT_UInt(glyph.glyphIndex)
-      r.packFontGlyphOnDemand(fontIndex, glyphIndex, arrangement.fontSize.int, 0, arrangement.textFlags)
-      let packed = r.getPackedGlyphPtr(fontIndex, glyphIndex, arrangement.fontSize.int, 0, arrangement.textFlags)
+      let gSize = glyphSize(glyph)
+      let gFlags = glyphFlags(glyph)
+      r.packFontGlyphOnDemand(fontIndex, glyphIndex, gSize, 0, gFlags)
+      let packed = r.getPackedGlyphPtr(fontIndex, glyphIndex, gSize, 0, gFlags)
       if packed == nil:
         complete = false
         continue
@@ -1461,14 +1477,16 @@ proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
 
       let x0 = round(pos.x + glyph.pos.x + screenOffset.x + packed.xoff) - screenOffset.x
       let y0 = round(pos.y + glyph.pos.y + screenOffset.y + packed.yoff) - screenOffset.y
-      emitGlyph(packed, x0, y0)
+      emitGlyph(glyph, packed, x0, y0)
 
   else:
     for glyph in arrangement.glyphs:
       let fontIndex = glyph.fontIndex.int
       let glyphIndex = FT_UInt(glyph.glyphIndex)
-      r.packFontGlyphOnDemand(fontIndex, glyphIndex, arrangement.fontSize.int, 0, arrangement.textFlags)
-      let packed = r.getPackedGlyphPtr(fontIndex, glyphIndex, arrangement.fontSize.int, 0, arrangement.textFlags)
+      let gSize = glyphSize(glyph)
+      let gFlags = glyphFlags(glyph)
+      r.packFontGlyphOnDemand(fontIndex, glyphIndex, gSize, 0, gFlags)
+      let packed = r.getPackedGlyphPtr(fontIndex, glyphIndex, gSize, 0, gFlags)
       if packed == nil:
         complete = false
         continue
@@ -1477,7 +1495,7 @@ proc buildTextMesh*(r: var FontRender, arrangement: UiTextArrangement,
 
       let x0 = pos.x + glyph.pos.x + packed.xoff
       let y0 = pos.y + glyph.pos.y + packed.yoff
-      emitGlyph(packed, x0, y0)
+      emitGlyph(glyph, packed, x0, y0)
 
   vertices.setLen(vertexIndex)
   result = r.storeTextMesh(cacheKey, arrangement, pos, screenOffset, color, transform,
@@ -1526,6 +1544,156 @@ proc arrangeText*(r: var FontRender, text: openArray[char], fontSize: float32, f
       return
 
   r.buildArrangementLegacy(textOwned, sizeIdx, asc, desc, maxWidth, result, primaryFont, firstLineOffset)
+
+type StyledSegment = object
+  first, last: int
+  fontId: FontId
+  fontSize: float32
+  flags: UiTextFlags
+  hasColor: bool
+  color: UiColor
+  underlineColor: UiColor
+  hasUnderlineColor: bool
+  underlineThickness: float32
+
+proc snapToRune(text: openArray[char], i: int): int =
+  var p = clamp(i, 0, text.len)
+  while p < text.len and (text[p].uint8 and 0xC0'u8) == 0x80'u8:
+    inc p
+  p
+
+proc arrangeStyledText*(r: var FontRender, text: openArray[char], fontSize: float32, fontId: FontId,
+    maxWidth: float32, textFlags: UiTextFlags, layout: UiTextLayoutOptions,
+    runs: openArray[UiTextStyleRun], sizeScale: float32 = 1.0'f32): UiTextArrangement {.raises: [].} =
+  ## Arranges `text` with `runs` overriding font, size, color and flags of byte ranges. The result
+  ## is a single arrangement: all glyphs share one line grid (tallest ascent/descent of any run),
+  ## carry their own size/flags/color, and underline/strikethrough are in `decorations`.
+  ## `sizeScale` multiplies the font sizes of the runs (`fontSize` must already be scaled).
+  prof("arrangeStyledText")
+  # Boundaries snapped to rune starts.
+  var cuts: seq[int] = @[0, text.len]
+  for run in runs:
+    if run.length <= 0: continue
+    cuts.add snapToRune(text, run.start.int)
+    cuts.add snapToRune(text, run.start.int + run.length.int)
+  cuts.sort()
+
+  var segments: seq[StyledSegment] = @[]
+  for ci in 0 ..< cuts.len - 1:
+    let first = cuts[ci]
+    let last = cuts[ci + 1]
+    if last <= first: continue
+    var seg = StyledSegment(first: first, last: last, fontId: fontId, fontSize: fontSize, flags: textFlags)
+    for run in runs:
+      if run.length <= 0: continue
+      let rs = snapToRune(text, run.start.int)
+      let re = snapToRune(text, run.start.int + run.length.int)
+      if first < rs or last > re: continue
+      if UiTextStyleField.Font in run.fields: seg.fontId = run.fontId
+      if UiTextStyleField.FontSize in run.fields and run.fontSize > 0.0'f32:
+        seg.fontSize = run.fontSize * sizeScale
+      if UiTextStyleField.Color in run.fields:
+        seg.hasColor = true
+        seg.color = run.color
+      if UiTextStyleField.UnderlineColor in run.fields:
+        seg.hasUnderlineColor = true
+        seg.underlineColor = run.underlineColor
+      if UiTextStyleField.UnderlineThickness in run.fields:
+        seg.underlineThickness = run.underlineThickness
+      seg.flags = (seg.flags + run.addFlags) - run.removeFlags
+    segments.add seg
+
+  let firstLineOffset = max(0.0'f32, layout.firstLineOffset)
+  result = UiTextArrangement(fontSize: fontSize, textFlags: textFlags,
+    firstLineOffset: firstLineOffset, numLines: 1, lastLineWidth: firstLineOffset)
+  if r.fonts.len == 0 or segments.len == 0:
+    return
+
+  # Shared line grid.
+  var asc = -1.0e9'f32
+  var desc = 1.0e9'f32
+  if layout.lineHeight > 0.0'f32:
+    asc = if layout.baseline > 0.0'f32: layout.baseline else: 0.0'f32
+    desc = asc - layout.lineHeight
+    if layout.baseline <= 0.0'f32:
+      for seg in segments:
+        let baseFont = if seg.fontId.int >= 0 and seg.fontId.int < r.fonts.len: seg.fontId else: 0'i16
+        r.ftSetupSize(seg.fontSize.int)
+        asc = max(asc, r.ftAscentDescent(r.styledFontId(baseFont, seg.flags).int).asc.float32)
+      desc = asc - layout.lineHeight
+  else:
+    for seg in segments:
+      let baseFont = if seg.fontId.int >= 0 and seg.fontId.int < r.fonts.len: seg.fontId else: 0'i16
+      r.ftSetupSize(seg.fontSize.int)
+      let (a, d) = r.ftAscentDescent(r.styledFontId(baseFont, seg.flags).int)
+      asc = max(asc, a.float32)
+      desc = min(desc, d.float32)
+  let lineHeight = asc - desc
+  result.ascent = asc
+  result.descent = desc
+  let segLayout = UiTextLayoutOptions(lineHeight: lineHeight, baseline: asc)
+
+  var lineIndex = 0
+  var xOffset = firstLineOffset
+  var maxWidth2 = 0.0'f32
+  for si in 0 ..< segments.len:
+    let seg = segments[si]
+    var opts = segLayout
+    opts.firstLineOffset = xOffset
+    let part = r.arrangeText(text.toOpenArray(seg.first, seg.last - 1), seg.fontSize, seg.fontId,
+      maxWidth, seg.flags, opts)
+    let yShift = lineIndex.float32 * lineHeight
+    for g in part.glyphs:
+      var glyph = g
+      glyph.pos.y += yShift
+      glyph.fontSize = seg.fontSize
+      glyph.textFlags = seg.flags
+      if seg.hasColor:
+        glyph.hasColor = true
+        glyph.color = seg.color
+        result.hasGlyphColors = true
+      result.glyphs.add glyph
+
+    let lineCount = max(1, part.lineEnds.len)
+    if UiTextFlag.Underline in seg.flags or UiTextFlag.Strikethrough in seg.flags:
+      let thickness = max(1.0'f32, round(if seg.underlineThickness > 0.0'f32:
+        seg.underlineThickness else: seg.fontSize / 14.0'f32))
+      for line in 0 ..< lineCount:
+        let x0 = if line == 0: xOffset else: 0.0'f32
+        let x1 = if part.lineEnds.len > 0: part.lineEnds[line] else: part.lastLineWidth
+        if x1 - x0 <= 0.0'f32:
+          continue
+        let top = (lineIndex + line).float32 * lineHeight
+        let color = if seg.hasUnderlineColor: seg.underlineColor else: seg.color
+        let hasColor = seg.hasUnderlineColor or seg.hasColor
+        if UiTextFlag.Underline in seg.flags:
+          result.decorations.add UiTextDecoration(x0: x0, x1: x1, thickness: thickness,
+            y: top + min(max(0.0'f32, lineHeight - thickness), asc + max(1.0'f32, seg.fontSize * 0.05'f32)),
+            hasColor: hasColor, color: color)
+        if UiTextFlag.Strikethrough in seg.flags:
+          result.decorations.add UiTextDecoration(x0: x0, x1: x1, thickness: thickness,
+            y: top + asc - seg.fontSize * 0.3'f32 - thickness * 0.5'f32,
+            hasColor: hasColor, color: color)
+
+    if part.lineEnds.len > 0:
+      if si > 0 and result.lineEnds.len > 0:
+        result.lineEnds[result.lineEnds.len - 1] = part.lineEnds[0]
+        for li in 1 ..< part.lineEnds.len:
+          result.lineEnds.add part.lineEnds[li]
+      else:
+        for e in part.lineEnds:
+          result.lineEnds.add e
+    maxWidth2 = max(maxWidth2, part.size.x)
+    lineIndex += max(1, part.numLines.int) - 1
+    xOffset = part.lastLineWidth
+    result.lastLineWidth = part.lastLineWidth
+
+  result.numLines = (lineIndex + 1).int32
+  result.size = vec2(maxWidth2, max(1.0'f32, result.numLines.float32 * lineHeight))
+  var h: Hash = result.glyphs.hash
+  for d in result.decorations:
+    h = h xor d.hash
+  result.contentHash = h
 
 proc addFontFace*(r: var FontRender, name: string, content: string): FontId {.raises: [].} =
   if cast[pointer](r.fontLibrary) == nil:

@@ -4,13 +4,20 @@
 ## built-in tool windows: settings, demo, gamepad, profiler overlay, theme
 ## editor and debug panels. This file only configures the app, enables the
 ## tool windows and registers the demo's custom material.
+import std/math
 import nuigi
 import nuigi/sdl3_app
 import nuigi/backend/sdl3/sdl3
+import nuigi/widgets
+import nuigi/widgets/dynamic_virtuallist
+import nuigi/widgets/windows
+when defined(nuiCacheSmoke):
+  import std/assertions
 when not defined(emscripten):
   import std/os
   import nuigi/rendering/render2d
 
+import nuigi/debug/profiler
 include nuigi/util/compat2
 
 when defined(nimony):
@@ -33,8 +40,19 @@ else:
 var app: Sdl3App
 
 proc renderUi(app: var Sdl3App) =
-  # All demo content comes from the host's built-in tool windows.
-  discard
+  when defined(nuiCacheSmoke):
+    app.ui.node:
+      discard app.ui.size(200, 100).position(20, 20)
+      let hit = app.ui.reuseCachedNode(dirty = app.renderedFrames == 3)
+      let expectedHit = if app.renderedFrames == 3: false else: app.renderedFrames > 0
+      assert hit == expectedHit
+      if not hit:
+        app.ui.node:
+          discard app.ui.size(100, 50).styleIndex(UiStyleIndexDefault)
+          discard app.ui.fillBackground().textStyleIndex(int(UiStyleIndexDefaultText)).text("Cached widget")
+  else:
+    # All demo content comes from the host's built-in tool windows.
+    discard
 
 when not defined(emscripten):
   proc registerCustomMaterial() =
@@ -91,13 +109,26 @@ proc main(quitImmediately: bool) =
       app.deinit()
     return
 
-  assumeSyncBlock:
-    app.run()
-  # On Emscripten `run` unwinds to the browser; the host deinitializes the
-  # app from the browser tick when it quits.
-  when not defined(emscripten):
+  when defined(nuiCacheSmoke):
+    app.showSettingsWindow = false
+    app.showDemoWindow = false
+    app.showGamepadWindow = false
+    for frame in 0 ..< 6:
+      assumeSyncBlock:
+        app.requestRender()
+        let presented = app.tick()
+        assert presented
     assumeSyncBlock:
       app.deinit()
+    echo "Widget cache SDL3 smoke test passed"
+  else:
+    assumeSyncBlock:
+      app.run()
+    # On Emscripten `run` unwinds to the browser; the host deinitializes the
+    # app from the browser tick when it quits.
+    when not defined(emscripten):
+      assumeSyncBlock:
+        app.deinit()
 
 var quitImmediately = false
 
