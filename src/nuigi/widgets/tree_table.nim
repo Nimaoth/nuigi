@@ -1151,12 +1151,12 @@ proc buildChevronDeferred(b: var UiBuilder, nodeIdx: int, userData: int) =
   if nodeIdx < 0 or nodeIdx >= b.frame.nodes.len:
     return
   let n = b.frame.nodes[nodeIdx].addr
-  let origin = b.absoluteNodePos(nodeIdx)
   let size = n.size
   if size.x <= 0.0'f32 or size.y <= 0.0'f32:
     return
   let inset = 2.0'f32
-  let innerPos = origin + vec2(inset, inset)
+  let style = b.nodeStyle(n)
+  let innerPos = vec2(inset, inset) - vec2(style[].paddingX, style[].paddingY)
   let innerSize = vec2(max(0.0'f32, size.x - inset * 2.0'f32), max(0.0'f32, size.y - inset * 2.0'f32))
   if innerSize.x <= 0.0'f32 or innerSize.y <= 0.0'f32:
     return
@@ -1173,6 +1173,7 @@ proc buildChevronDeferred(b: var UiBuilder, nodeIdx: int, userData: int) =
     kind: CmdRawVertices,
     vertexData: data,
     vertexCount: count.int32,
+    vertexCoordinatesLocal: true,
     color: color,
   )
   b.withParent(nodeIdx):

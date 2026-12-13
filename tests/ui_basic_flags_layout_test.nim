@@ -954,6 +954,64 @@ proc expectedTreeNames(maxDepth, childrenPerNode: int): seq[string] =
   result.add("root")
   expectedTreeNamesRec(result, @[], 1, maxDepth, childrenPerNode)
 
+block treeTableChevronCachedCoordinates:
+  for mesh in [false, true]:
+    var state = CacheTestState()
+    var b = newBuilder(fixedMeasureText)
+    b.createCacheTextureFn = createTestCache
+    b.freeCacheTextureFn = freeTestCache
+    b.cacheTextureUserData = state.addr
+    for frame in 0 ..< 12:
+      b.cachingEnabled = frame mod 2 == 0
+      discard b.beginUiFrame(400, 300)
+      var rootIndex = -1
+      b.node:
+        rootIndex = b.currentNodeIndex
+        discard b.size(180, 160).position(40, 30 + frame.float32)
+        require(not b.reuseCachedNode(dirty = true), "dirty tree table frame must rebuild")
+        let cursor = newTreeCursor(1, 1)
+        proc renderRow(b: var UiBuilder, cursor: TreeCursor, index: int)
+            {.gcsafe, raises: [], nimcall.} =
+          b.label(cursor.fieldName):
+            discard b.fit()
+        b.treeTable(cursor, renderRow)
+        b.node:
+          discard b.size(0, 0).deferBuild(shiftChevronParent, rootIndex)
+      b.endUiFrame(buildMeshRenderCommands = mesh)
+      var iconIndex = -1
+      for i in 0 ..< b.frame.nodes.len:
+        if b.nodes[i].nodeDebugName() == "symbol" and
+            b.nodeCustomCommands(i)[].len == 1:
+          iconIndex = i
+          break
+      require(iconIndex >= 0, "tree table must build its chevron")
+      let custom = b.nodeCustomCommands(iconIndex)[]
+      require(custom.len == 1 and custom[0].vertexCoordinatesLocal,
+        "tree table chevron geometry must stay node-local until rendering")
+      let origin = b.absoluteNodePos(iconIndex) +
+        vec2(b.nodeStyle(iconIndex)[].paddingX, b.nodeStyle(iconIndex)[].paddingY)
+      var captureOffset = vec2(0.0'f32)
+      var rendered = 0
+      for command in b.frameOutput.commands:
+        if command.kind == CmdRenderTarget:
+          captureOffset = if command.imageId.uint64 == 0: vec2(0.0'f32)
+            else: b.absoluteNodePos(command.nodeIndex.int)
+        elif command.kind == CmdRawVertices and command.nodeIndex == iconIndex.int32:
+          inc rendered
+          require(not command.vertexCoordinatesLocal,
+            "renderers must receive resolved tree table chevron vertices")
+          require(command.vertexCount == custom[0].vertexCount,
+            "rendering must preserve tree table chevron geometry")
+          for i in 0 ..< command.vertexCount.int:
+            let expected = custom[0].vertexData[i].pos + origin - captureOffset
+            require(approxEq(command.vertexData[i].pos.x, expected.x) and
+              approxEq(command.vertexData[i].pos.y, expected.y),
+              "tree table chevron must follow final layout in ordinary and cache-capture frames")
+      require(rendered == 1,
+        "each frame must emit exactly one correctly positioned tree table chevron")
+    require(state.created > 0, "tree table regression must exercise real cache captures")
+    b.clearWidgetCaches()
+
 var plotTransformCalls = 0
 
 proc plotTestValue(x: float32, userData: int): float32 {.gcsafe, raises: [].} =
