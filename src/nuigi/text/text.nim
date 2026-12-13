@@ -140,7 +140,7 @@ func textFlagBits*(flags: UiTextFlags): uint64 {.inline.} =
   if UiTextFlag.Strikethrough in flags:
     result = result or 8'u64
 
-const hashSeed = Hash(14695981039346656037'u64 shr 1)
+const hashSeed = cast[Hash](uint((14695981039346656037'u64 shr 1) and uint64(high(uint))))
 
 func mixHash(h, v: Hash): Hash {.inline.} =
   ## Order-sensitive combination (`!&` collides for swapped values such as color channels).
