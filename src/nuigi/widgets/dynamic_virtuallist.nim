@@ -54,6 +54,8 @@ type UiVariableListStorage* = ref object of UiNodeStorageData
   scrollbarThumbIndex*: int
   scrollbarMarkers*: seq[UiScrollbarMarker]
   scrollbarMarkerCommands: seq[UiRenderCommand]
+  scrollTextSnapStepsY*: uint8
+    ## Vertical glyph phases per pixel while scrolling; 0 uses the default (see `UiTextSnap.ySteps`).
 
 type UiDynamicVirtualListStorage* = ref object of UiVariableListStorage
   renderedItemIndexes: seq[int]
@@ -61,6 +63,9 @@ type UiDynamicVirtualListStorage* = ref object of UiVariableListStorage
   scrollVelocityY: float32
   scrollRemainingY: float32
   scrollAnimationOffsetY: float32
+  scrollMoving: bool
+    ## True while the offset is animating or changed since the last frame. Text inside
+    ## the list is not y-snapped then, and the offset is rounded to whole pixels once it stops.
   buildItem: UiDynamicVirtualListItemProc
   customRowLayout: UiCustomLayoutProc
   buildItemUserData: int
@@ -83,6 +88,7 @@ proc copyScrollState(source, target: UiDynamicVirtualListStorage) =
   target.scrollVelocityY = source.scrollVelocityY
   target.scrollRemainingY = source.scrollRemainingY
   target.scrollAnimationOffsetY = source.scrollAnimationOffsetY
+  target.scrollMoving = source.scrollMoving
 
 proc cancelScrollAnimation(storage: UiDynamicVirtualListStorage) =
   storage.scrollVelocityY = 0.0'f32
@@ -100,7 +106,7 @@ proc animateScroll(storage: UiDynamicVirtualListStorage, frameTime: float32) =
   storage.scrollOffsetY += storage.scrollRemainingY - remaining
   storage.scrollRemainingY = remaining
   if abs(remaining) < 0.01'f32 and abs(storage.scrollVelocityY) < 0.5'f32:
-    storage.scrollOffsetY += remaining
+    storage.scrollOffsetY = round(storage.scrollOffsetY + remaining)
     storage.cancelScrollAnimation()
 
 proc getOrCreateDynamicVirtualListStorage*(b: var UiBuilder, node: ptr UiNode): UiDynamicVirtualListStorage =
@@ -559,7 +565,10 @@ proc dynamicVirtualListBuild(b: var UiBuilder, nodeIdx: int, propagateFitSizes: 
         fitViewportPadY, fitListPadY, fitListContentW, fitScrollbarWidth,
         fitNeedsScrollPre)
 
-  let unclampedScrollOffset = storage.scrollOffsetY
+  var unclampedScrollOffset = storage.scrollOffsetY
+  if not storage.scrollMoving:
+    storage.scrollOffsetY = round(storage.scrollOffsetY)
+    unclampedScrollOffset = storage.scrollOffsetY
   let measurementAnchorPixelOffset = storage.measurementAnchorTop - unclampedScrollOffset
   let initialScrollRange = if storage.pendingMeasurementAnchor:
       max(scrollRange, storage.itemTop(storage.measurementAnchorItem))
@@ -635,7 +644,7 @@ proc dynamicVirtualListBuild(b: var UiBuilder, nodeIdx: int, propagateFitSizes: 
             discard b.fitY(false).height(sharedHeight)
       if storage.customRowLayout == nil:
         let previousHeight = storage.estimatedItemHeight(itemIndex, heightHint)
-        let measuredHeight = max(1.0'f32, b.nodes[itemNodeIndex].size.y)
+        let measuredHeight = max(1.0'f32, ceil(b.nodes[itemNodeIndex].size.y - 0.001'f32))
         let heightDelta = storage.cacheHeight(itemIndex, measuredHeight)
         let preserveFollowingRows = itemIndex == firstRenderedItem and
           firstItemEnteredFromAbove
@@ -657,7 +666,7 @@ proc dynamicVirtualListBuild(b: var UiBuilder, nodeIdx: int, propagateFitSizes: 
         let renderedItemIndex = storage.renderedItemIndexes[renderedListIndex]
         let oldItemTop = storage.estimatedItemTop(renderedItemIndex, heightHint)
         let previousHeight = storage.estimatedItemHeight(renderedItemIndex, heightHint)
-        let measuredHeight = max(1.0'f32, b.nodes[itemNodeIdx].size.y)
+        let measuredHeight = max(1.0'f32, ceil(b.nodes[itemNodeIdx].size.y - 0.001'f32))
         let heightDelta = storage.cacheHeight(renderedItemIndex, measuredHeight)
         let preserveFollowingRows = renderedListIndex == 0 and
           firstItemEnteredFromAbove
@@ -1022,6 +1031,13 @@ proc dynamicVirtualList*(b: var UiBuilder,
         storage.animateScroll(frameTime)
       if storage.scrollRemainingY != 0.0'f32 or storage.scrollVelocityY != 0.0'f32:
         b.anythingAnimating = true
+      storage.scrollMoving = storage.scrollRemainingY != 0.0'f32 or
+        storage.scrollVelocityY != 0.0'f32 or
+        storage.scrollOffsetY != storage.scrollAnimationOffsetY
+      if b.backendType != UiBackendType.Terminal:
+        discard b.textSnap(UiTextSnapMode.Inherit,
+          if storage.scrollMoving: UiTextSnapMode.Subpixel else: UiTextSnapMode.Pixel,
+          ySteps = storage.scrollTextSnapStepsY)
 
       if fitSizing and not synchronized and synchronizeWith == nil:
         # The scrollbar track does not exist yet; the build skips it and the

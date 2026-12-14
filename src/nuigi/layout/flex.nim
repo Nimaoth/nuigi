@@ -662,6 +662,9 @@ proc applyFlexLayoutToChildren(b: var UiBuilder, parentIdx: int, parentFlex: ptr
         child.flags.incl SizeDirty
       of FlexAlignCenter:
         childCrossPos = max(0.0'f32, (line.crossSize - crossSize(child)) * 0.5'f32)
+        if b.backendType != UiBackendType.Terminal:
+          # Whole-pixel offsets keep children that snap independently (text, icons) aligned.
+          childCrossPos = (childCrossPos + 0.5'f32).int.float32
       of FlexAlignEnd:
         childCrossPos = max(0.0'f32, line.crossSize - crossSize(child))
       of FlexAlignBaseline:

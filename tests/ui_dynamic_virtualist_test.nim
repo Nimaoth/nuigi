@@ -277,7 +277,8 @@ proc testWheelTimingAndDirectionChanges() =
     "reversing wheel direction should cancel the old pending motion immediately")
   for frame in 0 ..< 60:
     b.buildScrollFrame()
-  require(abs(storage.scrollOffsetY - (beforeReverse - 20.0'f32)) < 0.001'f32,
+  require(abs(storage.scrollOffsetY - (beforeReverse - 20.0'f32)) <= 0.501'f32 and
+      storage.scrollOffsetY == round(storage.scrollOffsetY),
     "reversed scrolling should not resume the previous direction")
 
 proc testDirectScrollingCancelsWheelAnimation() =
@@ -299,7 +300,7 @@ proc testDirectScrollingCancelsWheelAnimation() =
     let offset = storage.scrollOffsetY
     for frame in 0 ..< 30:
       b.buildScrollFrame()
-    require(abs(storage.scrollOffsetY - offset) < 0.001'f32,
+    require(abs(storage.scrollOffsetY - offset) <= 0.501'f32,
       "direct navigation must clear both velocity and remaining wheel distance")
     require(not b.anythingAnimating, "cancelled wheel animation must stop rendering")
 
@@ -837,7 +838,7 @@ proc testAnchorSurvivesHeightCacheInvalidation() =
         inc renderedIndex
 
 proc buildSlightHeightItem(b: var UiBuilder, itemIndex, userData: int) =
-  discard b.height(if itemIndex mod 2 == 0: 29.5'f32 else: 30.5'f32)
+  discard b.height(if itemIndex mod 2 == 0: 29.0'f32 else: 31.0'f32)
 
 proc buildTransientHeightItem(b: var UiBuilder, itemIndex, userData: int) =
   let context = cast[ptr TestListContext](userData)
@@ -903,7 +904,7 @@ proc testMeasuredCursorVisibilityAfterInvalidation() =
     storage.clearMeasuredHeights()
     storage.shiftScrollOffset(storage.itemTop(8) - 63 - storage.scrollOffsetY)
     storage.preserveItemAnchorAfterMeasurement(8)
-    discard storage.scrollToItem(8, 100, 7.5, false, false)
+    discard storage.scrollToItem(8, 100, 8.0, false, false)
     b.endUiFrame(buildRenderCommands = false)
     require(abs(storage.itemTop(8) - storage.scrollOffsetY - 63) < 0.001,
       "small height differences must not trigger cursor-margin scroll after invalidation")
@@ -912,7 +913,7 @@ proc testMeasuredCursorVisibilityAfterInvalidation() =
   storage.clearMeasuredHeights()
   storage.shiftScrollOffset(storage.itemTop(8) - 70 - storage.scrollOffsetY)
   storage.preserveItemAnchorAfterMeasurement(8)
-  discard storage.scrollToItem(8, 100, 7.5, false, false)
+  discard storage.scrollToItem(8, 100, 8.0, false, false)
   b.endUiFrame(buildRenderCommands = false)
   require(abs(storage.itemTop(8) - storage.scrollOffsetY - 63) < 0.001,
     "cursor rows outside the margin must still scroll using their measured height")
@@ -921,9 +922,9 @@ proc testMeasuredCursorVisibilityAfterInvalidation() =
   storage.clearMeasuredHeights()
   storage.shiftScrollOffset(storage.itemTop(8) - 63 - storage.scrollOffsetY)
   storage.preserveItemAnchorAfterMeasurement(8)
-  discard storage.scrollToItem(8, 100, 7.5, true, false)
+  discard storage.scrollToItem(8, 100, 8.0, true, false)
   b.endUiFrame(buildRenderCommands = false)
-  require(abs(storage.itemTop(8) - storage.scrollOffsetY - 35.25) < 0.001,
+  require(abs(storage.itemTop(8) - storage.scrollOffsetY - 35.5) < 0.501,
     "explicit centering must use measured height after invalidation")
   for target in [40, 2]:
     discard b.beginUiFrame(200, 100)
@@ -931,13 +932,13 @@ proc testMeasuredCursorVisibilityAfterInvalidation() =
     storage.clearMeasuredHeights()
     storage.shiftScrollOffset(storage.itemTop(8) - 63 - storage.scrollOffsetY)
     storage.preserveItemAnchorAfterMeasurement(8)
-    discard storage.scrollToItem(target, 100, 7.5, false, target == 2)
+    discard storage.scrollToItem(target, 100, 8.0, false, target == 2)
     b.endUiFrame(buildRenderCommands = false)
     let pixelOffset = storage.itemTop(target) - storage.scrollOffsetY
-    require(pixelOffset >= 7.499 and pixelOffset <= 63.001,
+    require(pixelOffset >= 7.999 and pixelOffset <= 63.001,
       "navigation to another row must take precedence over the old measurement anchor")
     if target == 2:
-      require(abs(pixelOffset - 35.25) < 0.001,
+      require(abs(pixelOffset - 35.5) < 0.501,
         "offscreen centering of another row must use its measured height")
 
 proc buildSynchronizedItem(b: var UiBuilder, itemIndex, userData: int) =

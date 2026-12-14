@@ -98,6 +98,13 @@ type
       ## The node itself is not hoverable; mouse hit-testing passes straight through it.
     NoChildHover
       ## Children of this node are not hoverable; hit-testing stops at this node.
+    WantsHoverChanged
+      ## The node (or a descendant) queried hover state via `wasHovered` while being built. Set
+      ## automatically. In render-on-demand mode, a change of the hovered node involving this node
+      ## or a descendant triggers a re-render.
+    WantsHover
+      ## Opt-in (`wantsHover`): additionally re-render on every mouse move over this node or a
+      ## descendant, even if the hovered node doesn't change.
     Scrollable
       ## Node can be scrolled (wheel / middle-drag) when its content exceeds its bounds.
     NodeStorageParent
@@ -866,6 +873,9 @@ type
       ## 1-based index into `UiFrame.customLayouts` for child layout; 0 = none.
     semanticsIndex*: uint16
       ## 1-based index into `UiFrame.semantics`; 0 = none.
+    textSnap*: UiTextSnap
+      ## Text snapping for this node's text and, for axes not `Inherit`, all descendants.
+      ## Set via `textSnap`.
 
     when defined(nuiDebug):
       debugName*: string
@@ -962,8 +972,9 @@ type
     ## multiplies the run font sizes. Produces one arrangement for the whole text.
   UiBuildTextMeshFn* = proc(arrangement: UiTextArrangement, pos: Vec2,
     screenOffset: Vec2, color: UiColor, transform: UiAffine2,
-    mode: UiTextRenderMode): tuple[data: ptr UncheckedArray[UiVertex], count: int, mode: UiTextRenderMode] {.raises: [].}
+    mode: UiTextRenderMode, snap: UiTextSnap): tuple[data: ptr UncheckedArray[UiVertex], count: int, mode: UiTextRenderMode] {.raises: [].}
     ## Callback that rasterizes `arrangement` into renderer-owned `UiVertex` data (runs during render-command build).
+    ## `snap` selects per-axis glyph snapping (`Inherit` axes follow the renderer's global flags).
     ## `mode` requests the compositing mode; the returned `mode` is the effective
     ## one after renderer-side fallbacks (transform, color glyphs, LCD disabled).
   UiOpenUrlFn* = proc(url: string): bool {.nimcall, raises: [].}
@@ -1033,6 +1044,8 @@ type
       ## state; changing it invalidates affected widget caches automatically.
     cacheCaptureDepth: int
       ## Nonzero while render commands are captured into a widget cache.
+    activeTextSnap: UiTextSnap
+      ## Snapping inherited from ancestors while building render commands.
     cacheCaptureOpaqueLcd: bool
       ## Whether the cache currently being captured asserts opaque LCD text.
     createCacheTextureFn*: UiCreateCacheTextureFn
@@ -1085,6 +1098,8 @@ type
       ## True if any animation is actively stepping this frame.
     renderedOnDemandLastPoll: bool
       ## Whether the previous render-on-demand poll had a real activity trigger.
+    anyHoverChangeWanted: bool
+      ## Set during a frame by `wantsAnyHoverChange`: any hovered-node change must re-render.
     antialiasMeshWidth*: float32
       ## Width in pixels of alpha fringes around rectangle fill and border meshes; zero disables them.
     windows*: UiNodeId
@@ -4074,6 +4089,7 @@ proc beginUiFrame*(b: var UiBuilder, ctx: UiFrameContext): var UiBuilder {.disca
   swap(b.previousFrame, b.frame)
 
   b.frameCtx = ctx
+  b.anyHoverChangeWanted = false
   if b.frameCtx.animationTick < 0.0'f32:
     b.frameCtx.animationTick = 0.0'f32
   b.frameOutput.clearFrameOutput()
@@ -5065,6 +5081,12 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
       discard transformStack.pop()
     return
 
+  let savedTextSnap = b.activeTextSnap
+  if n.textSnap.x != UiTextSnapMode.Inherit:
+    b.activeTextSnap.x = n.textSnap.x
+  if n.textSnap.y != UiTextSnapMode.Inherit:
+    b.activeTextSnap.y = n.textSnap.y
+
   if FillBackground in n.flags and nodeStyle.fillColor.a > 0:
     let squareCorners = SnapRect in n.flags and not nodeStyle[].hasPerCornerRadii and
       nodeStyle.cornerRadius <= 0.0'f32
@@ -5123,7 +5145,8 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
         else:
           requestedMode = UiTextRenderMode.Lcd
       let (vertexData, vertexCount, meshMode) = b.buildTextMesh(
-        arrangement[], contentOrigin, screenOffset, nodeText.textColor, transform, requestedMode)
+        arrangement[], contentOrigin, screenOffset, nodeText.textColor, transform, requestedMode,
+        b.activeTextSnap)
       if vertexData != nil and vertexCount > 0:
         b.pushMeshRenderCommand(layerIndex, UiRenderCommand(
           kind: CmdRawVertices,
@@ -5234,6 +5257,7 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
         vertexCount: vertexCount.int32,
       ), clipStack)
 
+  b.activeTextSnap = savedTextSnap
   if n.transformIndex >= 0:
     if transformStack.len > 1:
       discard transformStack.pop()
@@ -6610,6 +6634,34 @@ proc noChildHover*(b: var UiBuilder): var UiBuilder {.discardable.} =
   b.currentNode.flags.incl NoChildHover
   b
 
+proc wantsHover*(b: var UiBuilder): var UiBuilder {.discardable.} =
+  ## Opt in to a re-render on every mouse move over the current node or its descendants (e.g.
+  ## when reading `input.mouse` directly). Without this, `wasHovered` (which sets
+  ## `WantsHoverChanged` automatically) only re-renders when the hovered node changes.
+  b.currentNode.flags.incl WantsHover
+  b
+
+proc wantsHover*(b: var UiBuilder, idx: int): var UiBuilder {.discardable.} =
+  ## Like `wantsHover` for the node at `idx` in the current frame.
+  b.frame.nodes[idx].flags.incl WantsHover
+  b
+
+proc wantsHoverChanged*(b: var UiBuilder): var UiBuilder {.discardable.} =
+  ## Re-render when the hovered node changes to/from the current node or its descendants.
+  ## `wasHovered` already does this automatically.
+  b.currentNode.flags.incl WantsHoverChanged
+  b
+
+proc wantsAnyHoverChange*(b: var UiBuilder) =
+  ## Re-render whenever the hovered node changes anywhere, for this frame (e.g. inspectors that
+  ## reflect the hovered node). Must be called every frame it is needed.
+  b.anyHoverChangeWanted = true
+
+proc wantsHoverChanged*(b: var UiBuilder, idx: int): var UiBuilder {.discardable.} =
+  ## Like `wantsHoverChanged` for the node at `idx` in the current frame.
+  b.frame.nodes[idx].flags.incl WantsHoverChanged
+  b
+
 proc ignoreInContentExtent*(b: var UiBuilder): var UiBuilder {.discardable.} =
   ## Exclude the current node from its parent's accumulated content extent.
   b.currentNode.flags.incl IgnoreInContentExtent
@@ -6846,6 +6898,15 @@ proc maskChildren*(b: var UiBuilder): var UiBuilder {.discardable.} =
 proc scrollable*(b: var UiBuilder): var UiBuilder {.discardable.} =
   ## Current node should react to scroll events.
   b.currentNode.flags.incl Scrollable
+  b
+
+proc textSnap*(b: var UiBuilder, x: UiTextSnapMode, y: UiTextSnapMode,
+    xSteps: uint8 = 0, ySteps: uint8 = 0): var UiBuilder {.discardable.} =
+  ## Set per-axis text snapping for the current node and its descendants. `Inherit` axes keep the
+  ## enclosing value, falling back to the renderer's global font flags. `xSteps`/`ySteps` set the
+  ## phases per pixel for `Subpixel` axes (0 = default: 4 for x, 1 for y). Scrolling lists use `Subpixel` on y while
+  ## moving and `Pixel` once they stop.
+  b.currentNode.textSnap = UiTextSnap(x: x, y: y, xSteps: xSteps, ySteps: ySteps)
   b
 
 proc snapRect*(b: var UiBuilder, value = true): var UiBuilder {.discardable.} =
@@ -8075,8 +8136,65 @@ proc isPressed(b: UiBuilder, frame: ptr UiFrame, idx: int, includeChildren: bool
       return true
   return false
 
+proc hasFlagInChain(b: UiBuilder, idx: int, flags: UiFlags): bool =
+  var i = idx
+  while i >= 0 and i < b.frame.nodes.len:
+    if (flags * b.frame.nodes[i].flags) != {}:
+      return true
+    i = b.frame.nodes[i].parent.int
+  false
+
+proc isInChain(b: UiBuilder, idx: int, target: int): bool =
+  var i = idx
+  while i >= 0 and i < b.frame.nodes.len:
+    if i == target:
+      return true
+    i = b.frame.nodes[i].parent.int
+  false
+
+proc hasFlagOutsideChain(b: UiBuilder, idx, otherIdx: int, flags: UiFlags): bool =
+  ## Whether a node in the ancestor chain of `idx` that isn't in the chain of `otherIdx` has one of `flags`.
+  var i = idx
+  while i >= 0 and i < b.frame.nodes.len:
+    if (flags * b.frame.nodes[i].flags) != {} and not b.isInChain(otherIdx, i):
+      return true
+    i = b.frame.nodes[i].parent.int
+  false
+
+proc mouseMoveNeedsRender*(b: var UiBuilder, mouse: Vec2): bool =
+  ## Whether moving the mouse to `mouse` can change anything that depends on hover.
+  ## Call between frames. If the hovered node stays the same, true only when the node (or an
+  ## ancestor) has `WantsHover`. If it changes, true when a node (or ancestor) with
+  ## `WantsHoverChanged` is entered or left, i.e. is an ancestor of only one of the old and new
+  ## hovered nodes, or when either chain has `WantsHover`.
+  if b.frame.nodes.len == 0:
+    return true
+  var transformStack: seq[UiAffine2] = @[identityAffine2()]
+  var inverseStack: seq[UiAffine2] = @[identityAffine2()]
+  let newIndex = b.pickHoveredIndex(0, 0, 0, mouse.x, mouse.y, transformStack, inverseStack)
+  let newId = if newIndex >= 0: b.frame.nodes[newIndex].id else: noneNodeId()
+  let oldId = b.previousOutput.hoveredId
+  if newId == oldId:
+    return b.hasFlagInChain(newIndex, {WantsHover})
+  var oldIndex = -1
+  if oldId != noneNodeId():
+    oldIndex = b.currentNodeIndex(oldId, b.previousOutput.hoveredIndex)
+    if oldIndex < 0:
+      return true
+  if b.anyHoverChangeWanted:
+    return true
+  b.hasFlagInChain(newIndex, {WantsHover}) or b.hasFlagInChain(oldIndex, {WantsHover}) or
+    b.hasFlagOutsideChain(newIndex, oldIndex, {WantsHoverChanged}) or
+    b.hasFlagOutsideChain(oldIndex, newIndex, {WantsHoverChanged})
+
+proc markWantsHover(b: UiBuilder, nodeId: UiNodeId, indexHint: int) {.inline.} =
+  let idx = b.currentNodeIndex(nodeId, indexHint)
+  if idx >= 0 and idx < b.frame.nodes.len:
+    b.frame.nodes[idx].addr.flags.incl WantsHoverChanged
+
 proc wasHovered*(b: UiBuilder, nodeId: UiNodeId, includeChildren: bool = false, indexHint: int = -1): bool =
-  ## Check if the given node was hovered.
+  ## Check if the given node was hovered. Also flags the node as wanting hover updates.
+  b.markWantsHover(nodeId, indexHint)
   if nodeId == b.previousOutput.hoveredId:
     return true
   let prevIndex = b.previousNodeIndex(nodeId, indexHint)

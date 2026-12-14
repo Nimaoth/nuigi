@@ -164,27 +164,8 @@ proc appendFlagName(result: var string, flags: UiFlags, flagName: UiFlag, label:
 
 proc fmtFlagList(flags: UiFlags): string =
   var output = ""
-  appendFlagName(output, flags, AlignCenter, "AlignCenter")
-  appendFlagName(output, flags, SizeXKnown, "SizeXKnown")
-  appendFlagName(output, flags, SizeYKnown, "SizeYKnown")
-  appendFlagName(output, flags, FillX, "FillX")
-  appendFlagName(output, flags, FillY, "FillY")
-  appendFlagName(output, flags, FitX, "FitX")
-  appendFlagName(output, flags, FitY, "FitY")
-  appendFlagName(output, flags, AnchorX, "AnchorX")
-  appendFlagName(output, flags, AnchorY, "AnchorY")
-  appendFlagName(output, flags, DrawText, "DrawText")
-  appendFlagName(output, flags, FillBackground, "FillBackground")
-  appendFlagName(output, flags, MaskChildren, "MaskChildren")
-  appendFlagName(output, flags, PostProcessChildren, "PostProcessChildren")
-  appendFlagName(output, flags, LayoutVertical, "LayoutVertical")
-  appendFlagName(output, flags, LayoutHorizontal, "LayoutHorizontal")
-  appendFlagName(output, flags, FlexLayout, "FlexLayout")
-  appendFlagName(output, flags, GridLayout, "GridLayout")
-  appendFlagName(output, flags, DirectionReverse, "DirectionReverse")
-  appendFlagName(output, flags, NoHover, "NoHover")
-  appendFlagName(output, flags, NoChildHover, "NoChildHover")
-  appendFlagName(output, flags, SizeDirty, "SizeDirty")
+  for flag in low(UiFlag) .. high(UiFlag):
+    appendFlagName(output, flags, flag, $flag)
   if output.len == 0:
     output = "none"
   result = output
@@ -667,6 +648,8 @@ proc buildDebugListEntry(b: var UiBuilder, itemIndex: int, userData: int) {.nimc
 proc debugPanel*(b: var UiBuilder, debugPanel: var DebugPanel): var UiBuilder {.discardable.} =
   b.flushDeferredNodes()
   prof("debugPanel")
+  # The tree highlights the hovered node's row and picking mode follows the hovered node.
+  b.wantsAnyHoverChange()
   # Only pick nodes built before the debug panel, not the panel itself.
   let currentHoveredIndex = b.currentNodeIndex(b.previousOutput.hoveredId)
   let pickedHoveredNode = debugPanel.pickingMode and currentHoveredIndex >= 0

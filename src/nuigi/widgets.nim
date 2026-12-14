@@ -238,6 +238,8 @@ proc button*(b: var UiBuilder, text: string): bool =
     b.debugName("button")
     discard b.copyStyleIndex(UiStyleIndexButton)
     discard b.copyTextStyleIndex(UiStyleIndexButtonText)
+    if b.backendType == UiBackendType.Terminal:
+      discard b.padding(0)
     discard b.fitX().fitY()
     discard b.text(text)
     discard b.semanticRole(SemanticButton)

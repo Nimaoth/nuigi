@@ -32,6 +32,26 @@ type
       ## Like `Lcd`, but inside a widget cache asserted opaque behind the
       ## text: the blend preserves destination alpha.
 
+  UiTextSnapMode* {.pure.} = enum
+    ## How glyph placement is aligned on one screen axis.
+    Inherit
+      ## Use the enclosing node's mode, falling back to the renderer's global font flags.
+    Subpixel
+      ## Glyphs are rasterized at `xSteps`/`ySteps` evenly spaced phases per pixel on that axis
+      ## and placed on the nearest phase; the quad itself stays on whole pixels.
+    Pixel
+      ## Glyph origins are rounded to whole screen pixels.
+    Free
+      ## No snapping: glyphs sit at arbitrary subpixel positions (bilinear filtered,
+      ## never LCD). Use while content moves, e.g. during scrolling.
+
+  UiTextSnap* = object
+    ## Per-axis text snapping.
+    x*, y*: UiTextSnapMode
+    xSteps*, ySteps*: uint8
+      ## Phases per pixel for `Subpixel` on each axis (1..64); 0 means the default
+      ## (4 for x, 1 for y).
+
   UiTextStyleField* {.pure.} = enum
     ## Properties of a `UiTextStyleRun` that override the node's text properties.
     Font

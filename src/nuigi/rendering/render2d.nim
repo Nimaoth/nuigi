@@ -756,7 +756,7 @@ proc initRender2D*(r: var Render2D, fontRender: ptr FontRender, device: GPUDevic
   r.defaultMaterialId = 0
   r.lastBoundMaterial = 0
   r.sample_count = GPU_SAMPLECOUNT_8
-  r.queuedVertices = newSeqOfCap[Render2DVertex](10 * 1024 * 1024)
+  r.queuedVertices = newSeqOfCap[Render2DVertex](1024 * 1024 div sizeof(Render2DVertex))
 
   if not r.reloadShaders():
     deinitRender2D(r)

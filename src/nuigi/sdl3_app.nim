@@ -62,14 +62,14 @@ proc arrangeSdl3StyledText(text: openArray[char], fontId: UiFontId,
     font[].arrangeStyledText(text, fontSize, fontId, maxWidth, flags, layout, runs, sizeScale)
 
 proc meshSdl3Text(arrangement: UiTextArrangement, pos, offset: Vec2,
-    color: UiColor, transform: UiAffine2, mode: UiTextRenderMode):
+    color: UiColor, transform: UiAffine2, mode: UiTextRenderMode, snap: UiTextSnap):
     tuple[data: ptr UncheckedArray[UiVertex], count: int, mode: UiTextRenderMode]
     {.gcsafe, raises: [].} =
   var font: ptr FontRender
   assumeSyncBlock:
     font = activeFontRender
   let vertices = font[].buildTextMesh(arrangement, pos, offset, color,
-    transform, mode)
+    transform, mode, snap)
   (cast[ptr UncheckedArray[UiVertex]](vertices.data), vertices.count, vertices.mode)
 
 proc listSdl3Fonts(): seq[(string, UiFontId)] {.gcsafe, raises: [].} =

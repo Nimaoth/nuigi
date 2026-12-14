@@ -387,6 +387,36 @@ proc testModeFallbacks(r: var FontRender, fontId: FontId) =
     translateAffine2(offset), UiTextRenderMode.Lcd)
   assert misaligned.mode == UiTextRenderMode.Gray
 
+  # Per-axis snapping: a free y axis keeps fractional glyph positions (and
+  # cannot be LCD), a snapped y axis lands every quad on whole pixels.
+  let fracPos = vec2(margin + 0.3'f32, margin + 0.4'f32)
+  let freeY = r.buildTextMesh(arrangement, fracPos, vec2(0), color, identityAffine2(),
+    UiTextRenderMode.Lcd, UiTextSnap(y: UiTextSnapMode.Free))
+  assert freeY.mode == UiTextRenderMode.Gray
+  var anyFractionalY = false
+  for i in 0 ..< freeY.count:
+    if freeY.data[i].pos.y != round(freeY.data[i].pos.y):
+      anyFractionalY = true
+  assert anyFractionalY
+  let pixelY = r.buildTextMesh(arrangement, fracPos, vec2(0), color, identityAffine2(),
+    UiTextRenderMode.Gray, UiTextSnap(y: UiTextSnapMode.Pixel))
+  for i in 0 ..< pixelY.count:
+    assert pixelY.data[i].pos.y == round(pixelY.data[i].pos.y)
+
+  # Subpixel y keeps quads on whole pixels but rasterizes different phases.
+  let subY0 = r.buildTextMesh(arrangement, vec2(margin, margin), vec2(0), color,
+    identityAffine2(), UiTextRenderMode.Gray,
+    UiTextSnap(y: UiTextSnapMode.Subpixel, ySteps: 4))
+  let subY2 = r.buildTextMesh(arrangement, vec2(margin, margin + 0.5'f32), vec2(0), color,
+    identityAffine2(), UiTextRenderMode.Gray,
+    UiTextSnap(y: UiTextSnapMode.Subpixel, ySteps: 4))
+  var phaseDiffers = false
+  for i in 0 ..< subY2.count:
+    assert subY2.data[i].pos.y == round(subY2.data[i].pos.y)
+    if subY2.data[i].uv != subY0.data[i].uv:
+      phaseDiffers = true
+  assert phaseDiffers, "a half-pixel y offset must select a different raster phase"
+
   # LcdOpaque uses the same coverage vertices as Lcd; only the blend differs.
   let lcd = r.buildTextMesh(arrangement, pos, vec2(0), color, identityAffine2(),
     UiTextRenderMode.Lcd)

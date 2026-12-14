@@ -216,7 +216,7 @@ proc ensureAnchoredRow(b: var UiBuilder, storage: UiAnchoredVirtualListStorage,
       discard b.position(0, 0).fillX()
       storage.buildItem(b, item, storage.userData)
   discard b.postProcessChildren(row.nodeIndex)
-  row.height = max(0.0'f32, b.nodes[row.nodeIndex].size.y)
+  row.height = max(0.0'f32, ceil(b.nodes[row.nodeIndex].size.y - 0.001'f32))
   for peerIndex in 0..<storage.peers.len:
     let peer = storage.peers[peerIndex]
     let peerNode = b.nodes.len
@@ -225,7 +225,7 @@ proc ensureAnchoredRow(b: var UiBuilder, storage: UiAnchoredVirtualListStorage,
         discard b.position(0, 0).fillX()
         peer.storage.buildItem(b, item, peer.storage.userData)
     discard b.postProcessChildren(peerNode)
-    row.height = max(row.height, b.nodes[peerNode].size.y)
+    row.height = max(row.height, ceil(b.nodes[peerNode].size.y - 0.001'f32))
     row.peerNodes.add peerNode
   if row.peerNodes.len > 0:
     b.withParent(row.nodeIndex):
@@ -313,6 +313,18 @@ proc anchoredVirtualListBuild(b: var UiBuilder, viewportIndex: int,
   discard b.ensureRow(storage.position.itemIndex)
   storage.position.pixelOffset -= storage.pendingDelta
   storage.pendingDelta = 0
+  # Text is not y-snapped while the scroll spring runs; once it settles the
+  # offset (and, via rounded row heights, every row) lands on whole pixels.
+  let animating = storage.scrollRemaining != 0 or storage.scrollVelocity != 0
+  if not animating:
+    storage.position.pixelOffset = round(storage.position.pixelOffset)
+  if b.backendType != UiBackendType.Terminal:
+    let snap = UiTextSnap(
+      y: if animating: UiTextSnapMode.Subpixel else: UiTextSnapMode.Pixel,
+      ySteps: storage.scrollTextSnapStepsY)
+    b.frame.nodes[viewportIndex].textSnap = snap
+    for peer in storage.peers:
+      b.frame.nodes[peer.viewportIndex].textSnap = snap
 
   if storage.pendingReveal:
     let item = storage.revealItem
