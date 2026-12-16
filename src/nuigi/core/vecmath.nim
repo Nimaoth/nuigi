@@ -725,9 +725,6 @@ func max*(a: Vec3, b: float32): Vec3 =
 func max*(a: Vec4, b: float32): Vec4 =
   vec4(max(a.x, b), max(a.y, b), max(a.z, b), max(a.w, b))
 
-proc clamp*[T: Scalar](v, min, max: T): T =
-  max(min(v, max), min)
-
 proc clamp*(v, min, max: Vec2): Vec2 =
   vec2(clamp(v.x, min.x, max.x), clamp(v.y, min.y, max.y))
 

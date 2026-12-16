@@ -5226,9 +5226,6 @@ proc buildMeshRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheri
   if masksChildren:
     if clipStack.len > 0:
       discard clipStack.pop()
-    let nodeText = b.nodeText(idx)
-    let maxWidth = if WrapText in n.flags: contentSize.x else: -1.0'f32
-    let arrangement = b.getTextArrangement(nodeText, maxWidth)
     b.pushMeshRenderCommand(layerIndex, UiRenderCommand(
       kind: CmdClipPop,
       nodeIndex: idx.int32,
@@ -5342,7 +5339,7 @@ proc buildRenderCommands(b: var UiBuilder, idx: int, ox, oy: float32, inheritedL
       nodeIndex: idx.int32,
       textIndex: n.textIndex,
       pos: contentOrigin,
-      size: vec2(0.0'f32, 0.0'f32),
+      size: contentSize,
     ), clipStack)
     if nodeText.runs.len > 0:
       for decoration in arrangement.decorations:
@@ -8402,9 +8399,9 @@ proc buildDragUi(b: var UiBuilder) =
     discard b.beginNodeId("drag-tooltip")
     let uiCallback = b.dragData.uiCallback
     if uiCallback != nil:
-        let userData = b.dragData.userData
-        let canDrop = b.dragData.canDrop
-        uiCallback(b, userData, canDrop)
+      let userData = b.dragData.userData
+      let canDrop = b.dragData.canDrop
+      uiCallback(b, userData, canDrop)
     let input = b.frameCtx.input
     discard b.offsets(input.mouse.x, input.mouse.y, 0, 0).pivot(0, 1).finishAnchors().noHover()
     discard b.endNode()

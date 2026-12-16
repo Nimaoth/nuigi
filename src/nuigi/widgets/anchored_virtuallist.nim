@@ -323,8 +323,8 @@ proc anchoredVirtualListBuild(b: var UiBuilder, viewportIndex: int,
       y: if animating: UiTextSnapMode.Subpixel else: UiTextSnapMode.Pixel,
       ySteps: storage.scrollTextSnapStepsY)
     b.frame.nodes[viewportIndex].textSnap = snap
-    for peer in storage.peers:
-      b.frame.nodes[peer.viewportIndex].textSnap = snap
+    for i in 0..<storage.peers.len:
+      b.frame.nodes[storage.peers[i].viewportIndex].textSnap = snap
 
   if storage.pendingReveal:
     let item = storage.revealItem

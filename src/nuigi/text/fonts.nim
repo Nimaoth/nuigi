@@ -177,7 +177,7 @@ func normalizedFontName(name: string): string =
     if c in {'a'..'z', '0'..'9'}:
       result.add c
     elif c in {'A'..'Z'}:
-      result.add chr(ord(c) + 32)
+      result.add char(uint8(c) + 32'u8)
 
 proc fontCString(value: cstring): string =
   when defined(nimony):

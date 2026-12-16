@@ -16,6 +16,9 @@ import nuigi/widgets/textfield
 import nuigi/layout/flex
 export collapsing_header, colorpicker, textfield
 
+when defined(nimony):
+  import std/assertions
+
 include nuigi/util/compat2
 
 type UiVirtualListItemProc* = proc(b: var UiBuilder, itemIndex: int, userData: int) {.nimcall, gcsafe, raises: [].}
@@ -249,7 +252,7 @@ proc button*(b: var UiBuilder, text: string): bool =
     if b.previousOutput.clickedId == nodeId:
       b.requestFocus()
     focusActivated = b.wasFocusActivated()
-    let wasHovered = b.previousOutput.hoveredId == nodeId
+    let wasHovered = b.wasHovered(nodeId)
     discard b.fillBackground()
     b.animate(b.previousOutput.clickedId == nodeId or
         b.previousOutput.hoverBeganId == nodeId or

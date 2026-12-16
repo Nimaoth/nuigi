@@ -85,8 +85,8 @@ func hashIgnoreStyle*(x: string): Hash =
       inc(i)
     else:
       if c in {'A'..'Z'}:
-        c = chr(ord(c) + (ord('a') - ord('A'))) # toLower()
-      h = h !& uint64(ord(c))
+        c = char(uint8(c) + 32'u8) # toLower()
+      h = h !& uint64(uint8(c))
       inc(i)
   result = !$h
 
@@ -110,8 +110,8 @@ func hashIgnoreStyle*(sBuf: string, sPos, ePos: int64): Hash =
       inc(i)
     else:
       if c in {'A'..'Z'}:
-        c = chr(ord(c) + (ord('a') - ord('A'))) # toLower()
-      h = h !& uint64(ord(c))
+        c = char(uint8(c) + 32'u8) # toLower()
+      h = h !& uint64(uint8(c))
       inc(i)
   result = !$h
 
@@ -130,8 +130,8 @@ func hashIgnoreCase*(x: string): Hash =
   for i in 0..x.len-1:
     var c = x[i]
     if c in {'A'..'Z'}:
-      c = chr(ord(c) + (ord('a') - ord('A'))) # toLower()
-    h = h !& uint64(ord(c))
+      c = char(uint8(c) + 32'u8) # toLower()
+    h = h !& uint64(uint8(c))
   result = !$h
 
 func hashIgnoreCase*(sBuf: string, sPos, ePos: int64): Hash =
@@ -150,8 +150,8 @@ func hashIgnoreCase*(sBuf: string, sPos, ePos: int64): Hash =
   for i in sPos..ePos:
     var c = sBuf[i]
     if c in {'A'..'Z'}:
-      c = chr(ord(c) + (ord('a') - ord('A'))) # toLower()
-    h = h !& uint64(ord(c))
+      c = char(uint8(c) + 32'u8) # toLower()
+    h = h !& uint64(uint8(c))
   result = !$h
 
     # discard gFontRender.addFontFace("assets/dontuse/fonts/DejaVuSansMono-Bold.ttf")

@@ -587,6 +587,7 @@ proc rememberExpandedSubtree(e: TreeTable, nodeIndex: int, includeRoot: bool) =
 
 proc restoreRememberedChildren(e: TreeTable, parentIndex: int): seq[int] =
   ## Reattaches only remembered direct children that have returned to the source.
+  result = @[]
   let parentCursor = e.nodes[parentIndex].cursor.clone()
   let parentKey = parentCursor.cursorKey()
   if not e.rememberedParentCounts.hasKey(parentKey):
@@ -647,6 +648,7 @@ proc refreshNode(e: TreeTable, cursor: TreeCursor): int =
 
 proc expansionState*(e: TreeTable): seq[TreeTableExpansionEntry] =
   ## Returns active and temporarily missing expansion edges in tree order.
+  result = @[]
   if not e.initialized:
     return
   var seenKeys = initTable[string, bool]()
@@ -665,7 +667,8 @@ proc expansionState*(e: TreeTable): seq[TreeTableExpansionEntry] =
         key: node.cursor.cursorKey(),
         index: node.childIndex))
       seenKeys[node.cursor.cursorKey()] = true
-  for entry in e.rememberedExpansions:
+  for entryIndex in 0..<e.rememberedExpansions.len:
+    let entry {.cursor.} = e.rememberedExpansions[entryIndex]
     if not seenKeys.hasKey(entry.key):
       result.add(entry)
       seenKeys[entry.key] = true
@@ -1339,7 +1342,6 @@ proc treeTableColumnLayout(b: var UiBuilder, nodeIdx: int, userData: int) {.rais
   # No spec – legacy Fit-only path (backwards compatible)
   # -------------------------------------------------------------------------
   if userData == 0:
-    let gap = baseGap
     var colWidths: seq[float32] = @[0.0'f32]
     for rowIdx in b.children(nodeIdx):
       var k = 0
