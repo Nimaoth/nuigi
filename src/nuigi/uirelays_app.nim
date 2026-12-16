@@ -57,6 +57,8 @@ type
     input*: UiInputSnapshot
     running*: bool
     renderOnDemand*: bool
+    roundedShapes*: bool
+      ## Draw corner radii and circles antialiased; otherwise as plain rectangles.
     showSettingsWindow*, showDemoWindow*, showDebugPanel*: bool
     backgroundColor*: UiColor
     onRenderUi*: UirelaysRenderUiCallback
@@ -366,6 +368,7 @@ proc intersect(a, b: urc.Rect): urc.Rect =
   urc.rect(x0, y0, max(0, x1 - x0), max(0, y1 - y0))
 
 proc colorAt(app: UirelaysApp, x, y: int): urs.Color =
+  prof("uirelays.colorAt")
   for i in countdown(app.fills.high, 0):
     let r = app.fills[i].rect
     if x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h:
@@ -611,13 +614,13 @@ proc renderCommands(app: var UirelaysApp) =
       app.clip = clips[^1]
     of CmdRectFill:
       let box = transformedRectAabb(transform, command.pos, command.size)
-      if command.radius > 0.5'f32:
+      if app.roundedShapes and command.radius > 0.5'f32:
         app.drawRoundedShape(box.pos, box.size, command.radius, 0.0'f32, command.color, false)
       else:
         app.fillColor(roundRect(box.pos, box.size), command.color)
     of CmdRectStroke:
       let box = transformedRectAabb(transform, command.pos, command.size)
-      if command.radius > 0.5'f32:
+      if app.roundedShapes and command.radius > 0.5'f32:
         app.drawRoundedShape(box.pos, box.size, command.radius,
           max(1.0'f32, command.thickness), command.color, true)
       else:
@@ -630,8 +633,11 @@ proc renderCommands(app: var UirelaysApp) =
     of CmdCircleFill:
       let center = transform.transformPoint2(command.pos)
       let radius = max(0.0'f32, command.radius)
-      app.drawRoundedShape(center - vec2(radius), vec2(radius * 2.0'f32), radius,
-        0.0'f32, command.color, false)
+      if app.roundedShapes:
+        app.drawRoundedShape(center - vec2(radius), vec2(radius * 2.0'f32), radius,
+          0.0'f32, command.color, false)
+      else:
+        app.fillColor(roundRect(center - vec2(radius), vec2(radius * 2.0'f32)), command.color)
     of CmdLine:
       let a = transform.transformPoint2(command.pos)
       let b = transform.transformPoint2(command.pos2)
@@ -725,6 +731,11 @@ proc buildSettingsWindow*(app: var UirelaysApp) =
           var renderOnDemand = app.renderOnDemand
           discard b.checkbox("", renderOnDemand, labelledBy = b.lastNode.id)
           app.renderOnDemand = renderOnDemand
+          b.label("Rounded Shapes")
+          var roundedShapes = app.roundedShapes
+          if b.checkbox("", roundedShapes, labelledBy = b.lastNode.id):
+            app.requestRender()
+          app.roundedShapes = roundedShapes
           b.label("Mesh AA Width")
           var antialiasMeshWidth = b.antialiasMeshWidth
           discard b.dragFloat(antialiasMeshWidth, 0.0'f32, 0.0'f32, 4.0'f32,

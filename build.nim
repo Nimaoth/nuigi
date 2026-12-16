@@ -488,6 +488,12 @@ proc buildNuiDemo(compiler: NimCompiler, staticDependencies = false) =
     createDir("build")
     copyFile("assets/nuigi-demo.html", "build/nuigi-demo.html")
 
+proc buildUirelaysDemo() =
+  let passthroughArgs = passthroughArgs.join(" ")
+  createDir("bin")
+  echo "buildUirelaysDemo"
+  shell nimCommand(&"c -o:bin/uirelays-demo.exe --cc:clang --path:src --nimcache:build/nimcache-uirelays {passthroughArgs} examples/uirelays_demo.nim")
+
 proc buildTerminalDemo(compiler: NimCompiler) =
   let passthroughArgs = passthroughArgs.join(" ")
   createDir("bin")
@@ -985,6 +991,9 @@ proc main() =
     buildSdl3Static()
     buildFreetypeStatic()
     buildNuiDemo(Nim2, staticDependencies = true)
+
+  of "uirelays-demo":
+    buildUirelaysDemo()
 
   of "terminal-demo":
     buildTerminalDemo(compiler)
