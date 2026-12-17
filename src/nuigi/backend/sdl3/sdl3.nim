@@ -550,7 +550,7 @@ proc composeCustomBlendMode*(srcColorFactor, dstColorFactor: BlendFactor,
                                    colorOperation: BlendOperation,
                                    srcAlphaFactor, dstAlphaFactor: BlendFactor,
                                    alphaOperation: BlendOperation
-                               ): BlendMode {.importc.}
+                               ): BlendMode {.importc: "SDL_ComposeCustomBlendMode".}
 
 
 
