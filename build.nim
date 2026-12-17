@@ -214,7 +214,7 @@ proc buildSdl3Static() =
 
   requireProgram("cmake", "Install CMake to build SDL3.")
   let buildDir = "build/sdl3_static"
-  shell &"cmake -S vendor/SDL -B {buildDir} -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF{msvcStaticRuntimeFlag}"
+  shell &"cmake -S vendor/SDL -B {buildDir} -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON{msvcStaticRuntimeFlag}"
   shell &"cmake --build {buildDir} --config Release --parallel"
   when defined(windows):
     copyBuiltLibrary(buildDir, "SDL3-static.lib", "SDL3.lib")
@@ -331,7 +331,7 @@ proc buildFreetypeStatic() =
 
   requireProgram("cmake", "Install CMake to build FreeType.")
   let buildDir = "build/freetype_static"
-  shell &"cmake -S vendor/freetype -B {buildDir} -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DFT_DISABLE_HARFBUZZ=TRUE -DFT_DISABLE_BROTLI=TRUE -DFT_DISABLE_BZIP2=TRUE -DFT_DISABLE_PNG=TRUE -DFT_DISABLE_ZLIB=TRUE{msvcStaticRuntimeFlag}"
+  shell &"cmake -S vendor/freetype -B {buildDir} -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DFT_DISABLE_HARFBUZZ=TRUE -DFT_DISABLE_BROTLI=TRUE -DFT_DISABLE_BZIP2=TRUE -DFT_DISABLE_PNG=TRUE -DFT_DISABLE_ZLIB=TRUE -DCMAKE_POSITION_INDEPENDENT_CODE=ON{msvcStaticRuntimeFlag}"
   shell &"cmake --build {buildDir} --config Release --parallel"
   when defined(windows):
     copyBuiltLibrary(buildDir, "freetype.lib", "freetype.lib")
