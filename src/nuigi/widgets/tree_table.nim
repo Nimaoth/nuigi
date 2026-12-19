@@ -45,8 +45,23 @@ type
     nextChild: TreeCursor
     parentIndex: int
 
+  TreeTableExpansionChanged* = proc(cursor: TreeCursor, expanded: bool) {.gcsafe, raises: [].}
+    ## Called with a cloned cursor when a node changes between collapsed and expanded.
+
   # Per-instance state for one tree table, kept in the builder's node storage.
   TreeTable* = ref object of UiNodeStorageData
+    onExpansionChanged*: TreeTableExpansionChanged
+      ## Optional hook (nil by default) invoked on the UI thread, after the table
+      ## state has been updated, once per node that actually changes between
+      ## collapsed and expanded. Covers `toggleNode`, `expandNode`, pending
+      ## requests, keyboard and semantic expansion, `collapseAll`, `expandAll`,
+      ## incremental expand-all and `restoreExpansionState`. The root's implicit
+      ## initial expansion is not reported. When a collapsed node is expanded,
+      ## remembered descendants that come back expanded are reported too; when a
+      ## node is collapsed, its expanded descendants are reported as collapsed
+      ## (parents before children). Expand-all only reports newly expanded nodes.
+    pendingExpansionEvents: seq[tuple[cursor: TreeCursor, expanded: bool]]
+    expandAllPrevious: Table[string, TreeCursor]
     cursor*: TreeCursor
     nodes*: seq[ExpandedNode]
     rootNode*: int
@@ -82,6 +97,7 @@ type
     focusCursors: Table[uint64, TreeCursor]
     focusCursorsInitialized: bool
     listStorage: UiDynamicVirtualListStorage
+    pendingScrollCursor: TreeCursor
     hideRoot*: bool
 
   TreeTableRowRenderer* = proc(b: var UiBuilder, cursor: TreeCursor, index: int) {.nimcall, gcsafe, raises: [].}
@@ -283,6 +299,11 @@ method childCount*(c: TreeCursor): int {.base, gcsafe, raises: [].} =
   ## Returns the number of direct children under the current node.
   0
 
+method isExpandable*(c: TreeCursor): bool {.base, gcsafe, raises: [].} =
+  ## Returns whether the node can be expanded. Override for lazily loaded
+  ## nodes whose `childCount()` is still 0 until they are expanded.
+  c.childCount() > 0
+
 method enterChild*(c: TreeCursor): bool {.base, gcsafe, raises: [].} =
   ## Moves to the first child and returns false when the current node is a leaf.
   false
@@ -449,6 +470,48 @@ proc initializeTopology(e: TreeTable) =
   e.expandAllWork.setLen(0)
   e.expandingAll = false
 
+proc queueExpansion(e: TreeTable, cursor: TreeCursor, expanded: bool) =
+  if e.onExpansionChanged != nil:
+    e.pendingExpansionEvents.add((cursor.clone(), expanded))
+
+proc flushExpansionEvents(e: TreeTable) =
+  ## Delivers queued notifications after the table state is consistent so the
+  ## callback may safely call back into the table.
+  if e.pendingExpansionEvents.len == 0:
+    return
+  let events = e.pendingExpansionEvents
+  e.pendingExpansionEvents = @[]
+  let callback = e.onExpansionChanged
+  if callback == nil:
+    return
+  for event in events:
+    callback(event.cursor, event.expanded)
+
+proc expandedSnapshot(e: TreeTable): Table[string, TreeCursor] =
+  ## Captures the expanded set for diffing; empty unless a callback is installed.
+  result = initTable[string, TreeCursor]()
+  if e.onExpansionChanged == nil:
+    return
+  if not e.initialized:
+    result[e.cursor.cursorKey()] = e.cursor.clone()
+    return
+  for i in 0 ..< e.nodes.len:
+    let cursor = e.nodes[i].cursor
+    if cursor != nil:
+      result[cursor.cursorKey()] = cursor.clone()
+
+proc queueExpansionDiff(e: TreeTable, before: Table[string, TreeCursor], reportCollapsed: bool) =
+  if e.onExpansionChanged == nil:
+    return
+  for i in 0 ..< e.nodes.len:
+    let cursor = e.nodes[i].cursor
+    if cursor != nil and not before.hasKey(cursor.cursorKey()):
+      e.queueExpansion(cursor, true)
+  if reportCollapsed:
+    for key, cursor in before:
+      if not e.nodeByKey.hasKey(key):
+        e.queueExpansion(cursor, false)
+
 proc addExpandedNode(e: TreeTable, cursor: TreeCursor, parentIndex: int): int =
   ## Caches a newly expanded cursor and links it below its expanded parent.
   let childCount = cursor.childCount()
@@ -604,6 +667,7 @@ proc restoreRememberedChildren(e: TreeTable, parentIndex: int): seq[int] =
       continue
     if e.findExpandedNode(entry.key) < 0:
       result.add(e.addExpandedNode(resolved, parentIndex))
+      e.queueExpansion(resolved, true)
     else:
       let expandedIndex = e.findExpandedNode(entry.key)
       if expandedIndex >= 0:
@@ -684,6 +748,8 @@ proc sameExpansionState(a, b: openArray[TreeTableExpansionEntry]): bool =
 
 proc restoreExpansionState*(e: TreeTable, state: openArray[TreeTableExpansionEntry]) =
   ## Replaces expansion state and restores every currently resolvable edge.
+  let before = e.expandedSnapshot()
+  let queuedBefore = e.pendingExpansionEvents.len
   e.initializeTopology()
   e.rememberedExpansions.setLen(0)
   var rootCollapsed = false
@@ -697,12 +763,17 @@ proc restoreExpansionState*(e: TreeTable, state: openArray[TreeTableExpansionEnt
     discard e.addExpandedNode(e.cursor, -1)
     discard e.refreshNode(e.cursor.clone())
   e.recomputeTotals()
+  if e.onExpansionChanged != nil:
+    e.pendingExpansionEvents.setLen(queuedBefore)
+    e.queueExpansionDiff(before, reportCollapsed = true)
+    e.flushExpansionEvents()
 
 proc refreshRenderedNode*(e: TreeTable, cursor: TreeCursor) =
   ## Refreshes cached expansion bookkeeping for one row rendered this frame.
   prof("refreshRenderedNode")
   discard e.refreshNode(cursor)
   e.recomputeTotals()
+  e.flushExpansionEvents()
 
 proc refreshRenderedNodes*(e: TreeTable, rootAlreadyRefreshed = false) =
   ## Validates retained visible cursors and their ancestors without scanning
@@ -789,6 +860,7 @@ proc refreshRenderedNodes*(e: TreeTable, rootAlreadyRefreshed = false) =
       if chainIndex > 1:
         break
   e.recomputeTotals()
+  e.flushExpansionEvents()
 
 proc seek*(e: TreeTable, targetRow: int): bool =
   ## Positions the frame walk cursor at a visible row using cached subtree totals.
@@ -880,6 +952,10 @@ proc toggleNode*(e: var TreeTable, cursor: TreeCursor) =
       ""
     e.forgetExpansion(parentKey, key)
     e.rememberExpandedSubtree(idx, includeRoot = false)
+    e.queueExpansion(e.nodes[idx].cursor, false)
+    if e.onExpansionChanged != nil:
+      for descendantIndex in e.expandedSubtree(idx):
+        e.queueExpansion(e.nodes[descendantIndex].cursor, false)
     e.removeExpandedSubtree(idx)
   else:
     var parentIndex = -1
@@ -898,8 +974,10 @@ proc toggleNode*(e: var TreeTable, cursor: TreeCursor) =
         return
     e.forgetExpansion(parentKey, key)
     let expandedIndex = e.addExpandedNode(resolvedCursor, parentIndex)
+    e.queueExpansion(resolvedCursor, true)
     discard e.refreshNode(e.nodes[expandedIndex].cursor.clone())
   e.recomputeTotals()
+  e.flushExpansionEvents()
 
 proc expandNode*(e: TreeTable, cursor: TreeCursor) =
   ## Expands one node if needed while preserving already-expanded descendants.
@@ -924,8 +1002,15 @@ proc expandNode*(e: TreeTable, cursor: TreeCursor) =
       return
     e.forgetExpansion(parentCursor.cursorKey(), cursor.cursorKey())
   let expandedIndex = e.addExpandedNode(resolvedCursor, parentIndex)
+  e.queueExpansion(resolvedCursor, true)
   discard e.refreshNode(e.nodes[expandedIndex].cursor.clone())
   e.recomputeTotals()
+  e.flushExpansionEvents()
+
+proc scrollToCursor*(e: TreeTable, cursor: TreeCursor) =
+  ## Centers the row of `cursor` once it is visible (all its ancestors are expanded) and the list has been
+  ## laid out. Applied when the table is built next.
+  e.pendingScrollCursor = cursor.clone()
 
 proc requestTreeTableExpand*(b: var UiBuilder, cursor: TreeCursor): bool {.raises: [].} =
   ## Queues expansion on the nearest tree table owning the current deferred row.
@@ -965,9 +1050,16 @@ proc collapseAll*(e: var TreeTable) =
   e.rememberedExpansions.setLen(0)
   e.rememberedParentCounts = initTable[string, int]()
   if e.rootNode < 0:
+    let wasInitialized = e.initialized
     e.initializeTopology()
     discard e.addExpandedNode(e.cursor, -1)
+    if wasInitialized:
+      e.queueExpansion(e.cursor, true)
+      e.flushExpansionEvents()
     return
+  if e.onExpansionChanged != nil:
+    for nodeIndex in e.expandedSubtree(e.rootNode):
+      e.queueExpansion(e.nodes[nodeIndex].cursor, false)
   var childIndex = e.nodes[e.rootNode].firstChild
   while childIndex >= 0:
     let nextIndex = e.nodes[childIndex].nextSibling
@@ -977,6 +1069,7 @@ proc collapseAll*(e: var TreeTable) =
   e.nodes[e.rootNode].childIndex = e.cursor.index
   e.nodes[e.rootNode].childCount = e.cursor.childCount()
   e.nodes[e.rootNode].totalChildren = e.nodes[e.rootNode].childCount
+  e.flushExpansionEvents()
 
 proc countVisible(e: TreeTable): int =
   ## Returns the root plus all visible descendants of expanded nodes.
@@ -1075,7 +1168,8 @@ proc previousVisibleCursor(e: TreeTable, cursor: TreeCursor): TreeCursor =
   return current
 
 proc expandAll*(e: TreeTable) =
-  ## Expands every non-leaf node and builds the linked topology in preorder.
+  ## Expands every expandable node and builds the linked topology in preorder.
+  let before = e.expandedSnapshot()
   e.initializeTopology()
   let rootIndex = e.addExpandedNode(e.cursor, -1)
   var stack: seq[(TreeCursor, int)] = @[]
@@ -1087,23 +1181,32 @@ proc expandAll*(e: TreeTable) =
       var child = cursor.clone()
       if child.enterChild():
         while true:
-          if child.childCount() > 0:
+          if child.isExpandable():
             let childNodeIndex = e.addExpandedNode(child, parentIndex)
             stack.add((child.clone(), childNodeIndex))
           if not child.moveNext():
             break
   e.recomputeTotals()
+  e.queueExpansionDiff(before, reportCollapsed = false)
+  e.flushExpansionEvents()
 
 proc startExpandAll*(e: TreeTable) =
   ## Starts a resumable expansion from the root, replacing current expansion state.
+  e.expandAllPrevious = e.expandedSnapshot()
   e.initializeTopology()
   let rootIndex = e.addExpandedNode(e.cursor, -1)
+  if e.onExpansionChanged != nil and
+      not e.expandAllPrevious.hasKey(e.cursor.cursorKey()):
+    e.queueExpansion(e.cursor, true)
   var firstChild = e.cursor.clone()
   if firstChild.enterChild():
     e.expandAllWork.add(ExpandAllWork(
       nextChild: firstChild,
       parentIndex: rootIndex))
   e.expandingAll = e.expandAllWork.len > 0
+  if not e.expandingAll:
+    e.expandAllPrevious = initTable[string, TreeCursor]()
+  e.flushExpansionEvents()
 
 proc isExpandingAll*(e: TreeTable): bool =
   ## Returns whether an incremental expand-all traversal has unfinished work.
@@ -1127,8 +1230,11 @@ proc continueExpandAll*(e: TreeTable,
     else:
       e.expandAllWork[workIndex].nextChild = nextChild
 
-    if child.childCount() > 0:
+    if child.isExpandable():
       let childIndex = e.addExpandedNode(child, parentIndex)
+      if e.onExpansionChanged != nil and
+          not e.expandAllPrevious.hasKey(child.cursorKey()):
+        e.queueExpansion(child, true)
       var ancestorIndex = parentIndex
       while ancestorIndex >= 0:
         e.nodes[ancestorIndex].totalChildren += e.nodes[childIndex].childCount
@@ -1144,6 +1250,9 @@ proc continueExpandAll*(e: TreeTable,
       break
 
   e.expandingAll = e.expandAllWork.len > 0
+  if not e.expandingAll:
+    e.expandAllPrevious = initTable[string, TreeCursor]()
+  e.flushExpansionEvents()
   e.expandingAll
 
 proc buildChevronDeferred(b: var UiBuilder, nodeIdx: int, userData: int) =
@@ -1185,7 +1294,7 @@ proc buildChevronDeferred(b: var UiBuilder, nodeIdx: int, userData: int) =
 proc treeTableField*(b: var UiBuilder; e: var TreeTable, index: int) {.gcsafe.} =
   ## Renders one row with indentation, expansion control, background, and cells.
   prof("treeTableField")
-  let hasChildren = e.walkCursor.childCount() > 0
+  let hasChildren = e.walkCursor.isExpandable()
   var isExpanded = hasChildren and nodeIsExpanded(e, e.walkCursor, 0)
 
   # Alternating row background (zebra) – drawn first so hover can override.
@@ -1738,7 +1847,7 @@ proc treeTable*(b: var UiBuilder; cursor: TreeCursor, options: TreeTableOptions,
   if rightPressed and not b.wasFocusNavigationHandled() and
       ctx.focusCursors.hasKey(b.focusedNode.nodeIdValue()):
     let focusedCursor = ctx.focusCursors.getOrQuit(b.focusedNode.nodeIdValue())
-    if focusedCursor.childCount() > 0 and
+    if focusedCursor.isExpandable() and
         ctx.findExpandedNode(focusedCursor.cursorKey()) < 0:
       ctx.expandNode(focusedCursor)
       b.anythingAnimating = true
@@ -1804,6 +1913,16 @@ proc treeTable*(b: var UiBuilder; cursor: TreeCursor, options: TreeTableOptions,
     let focusedRow = ctx.visibleRowIndex(focusedCursor)
     if focusedRow >= 0:
       listStorage.centerItem(focusedRow)
+  if ctx.pendingScrollCursor != nil and listStorage != nil:
+    let row = ctx.visibleRowIndex(ctx.pendingScrollCursor)
+    # The list only knows the new row count after it was built, so wait for the next frame.
+    if row < 0:
+      ctx.pendingScrollCursor = nil
+    elif row < listStorage.itemCount and listStorage.viewportHeight > 0:
+      listStorage.centerItem(row)
+      ctx.pendingScrollCursor = nil
+    else:
+      b.anythingAnimating = true
   if options.expandCollapseButtons:
     b.label("Items: " & $count):
       discard b.fitX()

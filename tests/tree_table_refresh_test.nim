@@ -3,6 +3,7 @@ when defined(nimony):
 
 import nuigi/widgets/tree_table
 import tree_table_seek_test
+import tree_table_expansion_test
 
 when defined(nimony):
   import std/assertions
@@ -520,6 +521,7 @@ proc runTests() =
   testRootCollapseStatePersistsUnlessHidden()
   testHiddenRootRemainsExpanded()
   runTreeTableSeekTests()
+  runTreeTableExpansionTests()
   debugLog("tree table refresh tests succeeded")
 
 when isMainModule:
