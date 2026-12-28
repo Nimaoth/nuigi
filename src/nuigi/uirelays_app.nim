@@ -70,7 +70,6 @@ type
     lastTicks: uint64
     startTicks: uint64
     inputAccum: UiInputSnapshot
-    deferredEvents: seq[uri.Event]
     fills: seq[FillRecord]
     clip: urc.Rect
     images: Table[uint64, AppImage]
@@ -239,29 +238,7 @@ proc beginInputFrame(input: var UiInputSnapshot) =
   input.keysRepeated = {}
   input.navigationPressed = {}
   input.textInput.setLen(0)
-
-proc isDeferrable(event: uri.Event): bool =
-  event.kind in {uri.KeyDownEvent, uri.KeyUpEvent, uri.MouseDownEvent,
-    uri.MouseUpEvent, uri.MouseMoveEvent, uri.MouseWheelEvent, uri.WindowFocusLostEvent}
-
-proc conflictsWithFrame(input: UiInputSnapshot, event: uri.Event): bool =
-  ## True if applying the event now would merge with earlier events of the
-  ## frame in a way the UI cannot observe (e.g. press and release together).
-  case event.kind
-  of uri.KeyDownEvent, uri.KeyUpEvent:
-    let (found, key) = toUiKey(event.key)
-    if not found: return false
-    if event.kind == uri.KeyDownEvent:
-      return key in input.keysPressed or key in input.keysReleased or key in input.keysRepeated
-    return key in input.keysPressed
-  of uri.MouseDownEvent:
-    let button = toUiButton(event.button)
-    return button in input.mousePressed or button in input.mouseReleased
-  of uri.MouseUpEvent:
-    return toUiButton(event.button) in input.mousePressed
-  of uri.MouseMoveEvent:
-    return input.mousePressed != {} or input.mouseReleased != {}
-  else: return false
+  input.events.setLen(0)
 
 proc accumulateInput(app: var UirelaysApp, event: uri.Event) =
   template input: untyped = app.inputAccum
@@ -269,6 +246,8 @@ proc accumulateInput(app: var UirelaysApp, event: uri.Event) =
   of uri.MouseMoveEvent:
     let pos = vec2(event.x.float32, event.y.float32)
     input.mouseDelta += pos - input.mouse
+    input.events.add UiEvent(kind: ueMouseMove, mouse: pos, delta: pos - input.mouse,
+      mods: input.modsDown)
     input.mouse = pos
   of uri.MouseDownEvent, uri.MouseUpEvent:
     input.mouse = vec2(event.x.float32, event.y.float32)
@@ -277,27 +256,42 @@ proc accumulateInput(app: var UirelaysApp, event: uri.Event) =
       input.mouseDown.incl button
       input.mousePressed.incl button
       if button == MouseLeft: input.mouseClickCount = uint8(clamp(event.clicks, 0, 255))
+      input.events.add UiEvent(kind: ueMouseDown, mouse: input.mouse, button: button,
+        clickCount: uint8(clamp(event.clicks, 0, 255)), mods: input.modsDown)
     else:
       input.mouseDown.excl button
       input.mouseReleased.incl button
+      input.events.add UiEvent(kind: ueMouseUp, mouse: input.mouse, button: button,
+        mods: input.modsDown)
   of uri.MouseWheelEvent:
     input.wheel += vec2(event.x.float32, event.y.float32)
+    input.events.add UiEvent(kind: ueWheel, mouse: input.mouse,
+      delta: vec2(event.x.float32, event.y.float32), mods: input.modsDown)
   of uri.KeyDownEvent, uri.KeyUpEvent:
     let (found, key) = toUiKey(event.key)
+    input.modsDown = toUiModifiers(event.mods)
     if found:
       if event.kind == uri.KeyDownEvent:
-        if key in input.keysDown: input.keysRepeated.incl key
+        let repeated = key in input.keysDown
+        if repeated: input.keysRepeated.incl key
         else: input.keysPressed.incl key
         input.keysDown.incl key
+        input.events.add UiEvent(kind: (if repeated: ueKeyRepeat else: ueKeyDown),
+          mouse: input.mouse, key: key, mods: input.modsDown)
       else:
         input.keysDown.excl key
         input.keysReleased.incl key
-    input.modsDown = toUiModifiers(event.mods)
+        input.events.add UiEvent(kind: ueKeyUp, mouse: input.mouse, key: key, mods: input.modsDown)
   of uri.TextInputEvent:
+    var text = ""
     for c in event.text:
       if c == '\0': break
-      input.textInput.add c
+      text.add c
+    input.textInput.add text
+    if text.len > 0:
+      input.events.add UiEvent(kind: ueText, mouse: input.mouse, text: text, mods: input.modsDown)
   of uri.WindowFocusLostEvent:
+    input.events.add UiEvent(kind: ueFocusLost, mouse: input.mouse)
     input.keysReleased = input.keysReleased + input.keysDown
     input.mouseReleased = input.mouseReleased + input.mouseDown
     input.keysDown = {}
@@ -804,20 +798,8 @@ proc tick*(app: var UirelaysApp): bool =
     prof("events")
     app.inputAccum.beginInputFrame()
     var event = uri.Event()
-    var carried = move(app.deferredEvents)
-    app.deferredEvents = @[]
-    var carriedIndex = 0
-    while true:
-      if carriedIndex < carried.len:
-        event = carried[carriedIndex]
-        inc carriedIndex
-      elif not uri.pollEvent(event): break
+    while uri.pollEvent(event):
       hadEvents = true
-      # Once an event is deferred, later input events are too to keep order.
-      if event.isDeferrable and
-          (app.deferredEvents.len > 0 or app.inputAccum.conflictsWithFrame(event)):
-        app.deferredEvents.add event
-        continue
       case event.kind
       of uri.QuitEvent, uri.WindowCloseEvent:
         app.running = false
@@ -830,7 +812,6 @@ proc tick*(app: var UirelaysApp): bool =
       else:
         app.accumulateInput(event)
     if not app.running: return false
-    if app.deferredEvents.len > 0: app.dirty = true
     app.input = app.inputAccum
 
   let active = app.ui.shouldRender(hadEvents or app.dirty)

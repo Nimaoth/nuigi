@@ -1189,7 +1189,35 @@ proc testAnchoredFitEmptyAndTerminal() =
   require(storage.getViewportPosition().pixelOffset == -1,
     "terminal vertical positions must align to cells")
 
+proc testTrackClickWithPressAndReleaseInOneFrame() =
+  var b = newBuilder(fixedMeasureText)
+  var context = TestListContext(changedItemIndex: -1)
+  b.buildFrame(context)
+
+  let storage = b.dynamicListStorage()
+  let trackIndex = storage.scrollbarTrackIndex
+  require(trackIndex >= 0, "dynamic list should build a scrollbar track")
+  let trackPos = b.absoluteNodePos(trackIndex)
+  let trackSize = b.frame.nodes[trackIndex].size
+  let pressPos = trackPos + vec2(trackSize.x * 0.5'f32, trackSize.y - 2.0'f32)
+  let awayPos = vec2(0.0'f32, 0.0'f32)
+  b.buildFrame(context, UiInputSnapshot(
+    frameIndex: 1,
+    mouse: awayPos,
+    mousePressed: {MouseLeft},
+    mouseReleased: {MouseLeft},
+    events: @[
+      UiEvent(kind: ueMouseDown, mouse: pressPos, clickCount: 1),
+      UiEvent(kind: ueMouseUp, mouse: pressPos),
+      UiEvent(kind: ueMouseMove, mouse: awayPos),
+    ],
+  ))
+  require(storage.scrollOffsetY > 1000.0'f32,
+    "a track click with press and release in one frame must scroll to the press position; got " &
+      $storage.scrollOffsetY)
+
 proc runTests() =
+  testTrackClickWithPressAndReleaseInOneFrame()
   testAnchoredEndUsesCurrentFrameGeometry()
   testAnchoredFitEmptyAndTerminal()
   testAnchoredViewportMeasurementsAndEditFrame()

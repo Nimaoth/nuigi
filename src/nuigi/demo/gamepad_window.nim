@@ -293,6 +293,10 @@ proc applyToSnapshot*(input: DemoGamepadInput, snapshot: var UiInputSnapshot) =
   snapshot.keysPressed = snapshot.keysPressed + input.keysPressed
   snapshot.keysReleased = snapshot.keysReleased + input.keysReleased
   snapshot.navigationPressed = snapshot.navigationPressed + input.navigationPressed
+  for key in input.keysPressed:
+    snapshot.events.add UiEvent(kind: ueKeyDown, key: key, mouse: snapshot.mouse)
+  for key in input.keysReleased:
+    snapshot.events.add UiEvent(kind: ueKeyUp, key: key, mouse: snapshot.mouse)
 
 proc updateVisualState(gamepad: var DemoGamepad, b: var UiBuilder) =
   let blend = clamp(b.frameCtx.animationTick * 16.0'f32, 0.0'f32, 1.0'f32)

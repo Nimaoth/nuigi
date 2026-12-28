@@ -311,6 +311,7 @@ proc beginInputFrame(backend: var TerminalBackend) =
   backend.input.keysReleased = {}
   backend.input.keysRepeated = {}
   backend.input.textInput.setLen(0)
+  backend.input.events.setLen(0)
   if not backend.kittyKeyboard:
     backend.input.keysDown = {}
 
@@ -319,18 +320,26 @@ proc applyInputEvent(backend: var TerminalBackend, event: TerminalInputEvent) =
   of TerminalText:
     backend.input.textInput.add event.text
     backend.input.modsDown = event.textMods
+    backend.input.events.add UiEvent(kind: ueText, mouse: backend.input.mouse,
+      text: event.text, mods: event.textMods)
   of TerminalKey:
     backend.input.modsDown = event.keyMods
     case event.action
     of InputPress:
       backend.input.keysDown.incl event.key
       backend.input.keysPressed.incl event.key
+      backend.input.events.add UiEvent(kind: ueKeyDown, mouse: backend.input.mouse,
+        key: event.key, mods: event.keyMods)
     of InputRepeat:
       backend.input.keysDown.incl event.key
       backend.input.keysRepeated.incl event.key
+      backend.input.events.add UiEvent(kind: ueKeyRepeat, mouse: backend.input.mouse,
+        key: event.key, mods: event.keyMods)
     of InputRelease:
       backend.input.keysDown.excl event.key
       backend.input.keysReleased.incl event.key
+      backend.input.events.add UiEvent(kind: ueKeyUp, mouse: backend.input.mouse,
+        key: event.key, mods: event.keyMods)
   of TerminalMouseButton:
     let oldMouse = backend.input.mouse
     backend.input.mouse = cellCenter(event.buttonX, event.buttonY)
@@ -342,9 +351,13 @@ proc applyInputEvent(backend: var TerminalBackend, event: TerminalInputEvent) =
       backend.input.mousePressed.incl event.button
       if event.button == MouseLeft:
         backend.input.mouseClickCount = 1
+      backend.input.events.add UiEvent(kind: ueMouseDown, mouse: backend.input.mouse,
+        button: event.button, clickCount: 1, mods: event.buttonMods)
     of InputRelease:
       backend.input.mouseDown.excl event.button
       backend.input.mouseReleased.incl event.button
+      backend.input.events.add UiEvent(kind: ueMouseUp, mouse: backend.input.mouse,
+        button: event.button, mods: event.buttonMods)
     of InputRepeat:
       discard
   of TerminalMouseMove:
@@ -352,10 +365,14 @@ proc applyInputEvent(backend: var TerminalBackend, event: TerminalInputEvent) =
     backend.input.mouse = cellCenter(event.moveX, event.moveY)
     backend.input.mouseDelta += backend.input.mouse - oldMouse
     backend.input.modsDown = event.moveMods
+    backend.input.events.add UiEvent(kind: ueMouseMove, mouse: backend.input.mouse,
+      delta: backend.input.mouse - oldMouse, mods: event.moveMods)
   of TerminalMouseWheel:
     backend.input.mouse = cellCenter(event.wheelX, event.wheelY)
     backend.input.wheel.y += event.wheelDelta.float32
     backend.input.modsDown = event.wheelMods
+    backend.input.events.add UiEvent(kind: ueWheel, mouse: backend.input.mouse,
+      delta: vec2(0.0'f32, event.wheelDelta.float32), mods: event.wheelMods)
   of TerminalGridSize:
     backend.resize(event.width, event.height)
   of TerminalKittyFlags:

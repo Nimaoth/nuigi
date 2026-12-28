@@ -581,15 +581,15 @@ proc cursorAnchoredVirtualList*(b: var UiBuilder, initialCursor: UiListCursor,
       let range = max(0.0'f32, geometry.total - storage.viewportHeight)
       let travel = max(0.0'f32, storage.viewportHeight - b.nodes[thumb].size.y)
       let current = storage.position.cursor
-      if current != nil and current.canSeek() and MouseLeft in input.mouseDown and travel > 0:
+      if current != nil and current.canSeek() and travel > 0:
         var target = 0.0'f32
         var seeking = false
-        if b.wasHeld(thumb, includeChildren = true):
+        if MouseLeft in input.mouseDown and b.wasHeld(thumb, includeChildren = true):
           target = (geometry.offset + input.mouseDelta.y / travel * range) / max(1.0'f32, range)
           seeking = true
-        elif b.wasHeld(track):
+        elif b.wasGrabbed(track):
           let pos = b.absoluteNodePosPrev(b.nodes[track].id, track)
-          target = (input.mouse.y - pos.y - b.nodes[thumb].size.y * 0.5'f32) / travel
+          target = (b.holdPointer().y - pos.y - b.nodes[thumb].size.y * 0.5'f32) / travel
           seeking = true
         if seeking:
           let cursor = current.clone()
@@ -617,12 +617,12 @@ proc cursorAnchoredVirtualList*(b: var UiBuilder, initialCursor: UiListCursor,
         let input = b.frameCtx.input
         let travel = max(0.0'f32, b.nodes[track].size.x - b.nodes[thumb].size.x)
         let range = max(0.0'f32, storage.maxItemWidth - storage.viewportWidth)
-        if MouseLeft in input.mouseDown and travel > 0:
-          if b.wasHeld(thumb, includeChildren = true):
+        if travel > 0:
+          if MouseLeft in input.mouseDown and b.wasHeld(thumb, includeChildren = true):
             storage.scrollByX(input.mouseDelta.x / travel * range)
-          elif b.wasHeld(track):
+          elif b.wasGrabbed(track):
             let pos = b.absoluteNodePosPrev(b.nodes[track].id, track)
-            let target = clamp((input.mouse.x - pos.x - b.nodes[thumb].size.x * 0.5'f32) / travel,
+            let target = clamp((b.holdPointer().x - pos.x - b.nodes[thumb].size.x * 0.5'f32) / travel,
               0.0'f32, 1.0'f32) * range
             storage.scrollByX(target - storage.scrollOffsetX)
     if synchronizeWith != nil:

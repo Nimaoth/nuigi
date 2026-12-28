@@ -564,13 +564,13 @@ proc anchoredVirtualList*(b: var UiBuilder, itemCount: int,
       let range = max(0.0'f32,
         storage.estimatedTotalHeight(storage.itemCount, storage.heightHint) - storage.viewportHeight)
       let travel = max(0.0'f32, storage.viewportHeight - b.nodes[thumb].size.y)
-      if MouseLeft in input.mouseDown and travel > 0:
-        if b.wasHeld(thumb, includeChildren = true):
+      if travel > 0:
+        if MouseLeft in input.mouseDown and b.wasHeld(thumb, includeChildren = true):
           storage.scrollToEstimatedOffset(storage.scrollOffsetY + input.mouseDelta.y / travel * range)
-        elif b.wasHeld(track):
+        elif b.wasGrabbed(track):
           let pos = b.absoluteNodePosPrev(b.nodes[track].id, track)
           storage.scrollToEstimatedOffset(clamp(
-            (input.mouse.y - pos.y - b.nodes[thumb].size.y * 0.5'f32) / travel,
+            (b.holdPointer().y - pos.y - b.nodes[thumb].size.y * 0.5'f32) / travel,
             0.0'f32, 1.0'f32) * range)
 
     if horizontalScroll:
@@ -589,12 +589,12 @@ proc anchoredVirtualList*(b: var UiBuilder, itemCount: int,
         let input = b.frameCtx.input
         let travel = max(0.0'f32, b.nodes[track].size.x - b.nodes[thumb].size.x)
         let range = max(0.0'f32, storage.maxItemWidth - storage.viewportWidth)
-        if MouseLeft in input.mouseDown and travel > 0:
-          if b.wasHeld(thumb, includeChildren = true):
+        if travel > 0:
+          if MouseLeft in input.mouseDown and b.wasHeld(thumb, includeChildren = true):
             storage.scrollByX(input.mouseDelta.x / travel * range)
-          elif b.wasHeld(track):
+          elif b.wasGrabbed(track):
             let pos = b.absoluteNodePosPrev(b.nodes[track].id, track)
-            let target = clamp((input.mouse.x - pos.x - b.nodes[thumb].size.x * 0.5'f32) / travel,
+            let target = clamp((b.holdPointer().x - pos.x - b.nodes[thumb].size.x * 0.5'f32) / travel,
               0.0'f32, 1.0'f32) * range
             storage.scrollByX(target - storage.scrollOffsetX)
     if synchronizeWith != nil:

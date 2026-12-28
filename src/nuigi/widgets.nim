@@ -1244,7 +1244,7 @@ proc scrollBoxDeferred(b: var UiBuilder, nodeIdx: int, rawData: int) =
         b.wasHeld(thumbIdx, includeChildren = true)
       let clickedTrack =
         trackIdx >= 0 and
-        b.wasHeld(trackIdx, includeChildren = true)
+        b.wasGrabbed(trackIdx, includeChildren = true)
 
       if draggingThumb or clickedTrack:
         storage.cancelScrollAnimation()
@@ -1254,7 +1254,7 @@ proc scrollBoxDeferred(b: var UiBuilder, nodeIdx: int, rawData: int) =
           if travel <= 0.0'f32:
             0.0'f32
           else:
-            clamp((b.frameCtx.input.mouse.y - viewportPos.y - thumbHeight * 0.5'f32) / travel, 0.0'f32, 1.0'f32)
+            clamp((b.holdPointer().y - viewportPos.y - thumbHeight * 0.5'f32) / travel, 0.0'f32, 1.0'f32)
         scrollOffset[] = (-pointerNorm * scrollRange).float.floor
         contentNode.pos.y = scrollOffset[].float32
 
@@ -1553,13 +1553,13 @@ proc virtualList*(b: var UiBuilder,
 
         let sbInput = b.frameCtx.input
         let draggingThumb = vlThumbIdx >= 0 and MouseLeft in sbInput.mouseDown and b.wasHeld(vlThumbIdx, includeChildren = true)
-        let clickedTrack = b.wasHeld(vlTrackIdx, includeChildren = true)
+        let clickedTrack = b.wasGrabbed(vlTrackIdx, includeChildren = true)
 
         if (draggingThumb or clickedTrack) and vlSbTravel > 0.0'f32:
           let vlTrackId = b.nodes[vlTrackIdx].id
           let sbAbsPos = b.absoluteNodePosPrev(vlTrackId, vlTrackIdx)
           let pointerNorm = clamp(
-            (sbInput.mouse.y - sbAbsPos.y - vlSbThumbH * 0.5'f32) / vlSbTravel,
+            (b.holdPointer().y - sbAbsPos.y - vlSbThumbH * 0.5'f32) / vlSbTravel,
             0.0'f32, 1.0'f32)
           scrollOffset = (pointerNorm * vlSbRange).float
           vlRaw[0].scrollOffsetY = scrollOffset.float32

@@ -786,7 +786,106 @@ proc testTextBoxResultPrecedenceAndRepeats() =
   require(buildBox() == TextBoxResult.NoChange, "unfocused textbox should ignore Escape")
   b.endUiFrame(buildRenderCommands = false)
 
+proc keyEvent(key: UiKey, kind = ueKeyDown, mods: UiModifiers = {}): UiEvent =
+  UiEvent(kind: kind, key: key, mods: mods)
+
+proc textEvent(text: string): UiEvent =
+  UiEvent(kind: ueText, text: text)
+
+proc testTextFieldHandlesAllEventsOfAFrame() =
+  var b = newBuilder(fixedMeasureText)
+  var text = ""
+  let state = TextFieldStorage()
+  discard b.beginUiFrame(200.0, 120.0)
+  discard b.textField(text, "Name", state)
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200.0, 120.0, input = UiInputSnapshot(keysPressed: {KeyTab}))
+  discard b.textField(text, "Name", state)
+  b.endUiFrame(buildRenderCommands = false)
+
+  discard b.beginUiFrame(200.0, 120.0, input = UiInputSnapshot(events: @[
+    textEvent("a"), textEvent("b"), keyEvent(KeyBackspace), keyEvent(KeyBackspace, ueKeyRepeat),
+    textEvent("c"), keyEvent(KeyLeft), textEvent("d")]))
+  discard b.textField(text, "Name", state)
+  require(text == "dc", "ordered events of one frame must all apply: a, b, 2x Backspace, c, Left, d")
+  b.endUiFrame(buildRenderCommands = false)
+
+  discard b.beginUiFrame(200.0, 120.0, input = UiInputSnapshot(events: @[
+    keyEvent(KeyEnter), textEvent("x")]))
+  require(b.textField(text, "Name", state) and text == "dxc",
+    "submitting must not drop later events of the same frame")
+  b.endUiFrame(buildRenderCommands = false)
+
+proc testTextBoxHandlesAllEventsOfAFrame() =
+  var b = newBuilder(fixedMeasureText)
+  var text = ""
+  let state = TextBoxStorage()
+  discard b.beginUiFrame(200.0, 120.0)
+  discard b.textBox(text, "Box", state)
+  b.endUiFrame(buildRenderCommands = false)
+  discard b.beginUiFrame(200.0, 120.0, input = UiInputSnapshot(keysPressed: {KeyTab}))
+  discard b.textBox(text, "Box", state)
+  b.endUiFrame(buildRenderCommands = false)
+
+  discard b.beginUiFrame(200.0, 120.0, input = UiInputSnapshot(events: @[
+    textEvent("ab"), keyEvent(KeyEnter), textEvent("c"), keyEvent(KeyUp), textEvent("X"),
+    keyEvent(KeyDown), keyEvent(KeyBackspace)]))
+  require(b.textBox(text, "Box", state) == TextBoxResult.TextChanged and text == "aXb\n",
+    "ordered edits and navigation in one frame must apply in sequence")
+  b.endUiFrame(buildRenderCommands = false)
+
+proc testTextFieldClickAndDragInOneFrame() =
+  var b = newBuilder(fixedMeasureText)
+  var text = "abcdef"
+  let state = TextFieldStorage()
+  discard b.beginUiFrame(200.0, 120.0)
+  discard b.textField(text, "Name", state)
+  b.endUiFrame(buildRenderCommands = false)
+  let fieldIndex = b.textFieldIndex()
+  let origin = b.absoluteNodePos(fieldIndex)
+  let padding = b.nodeStyle(fieldIndex)
+  let startX = origin.x + padding.paddingX + 5.0'f32
+  let y = origin.y + padding.paddingY + 5.0'f32
+  discard b.beginUiFrame(200.0, 120.0, input = UiInputSnapshot(events: @[
+    UiEvent(kind: ueMouseDown, mouse: vec2(startX, y), clickCount: 1),
+    UiEvent(kind: ueMouseMove, mouse: vec2(startX + 30.0'f32, y)),
+    UiEvent(kind: ueMouseUp, mouse: vec2(startX + 30.0'f32, y)),
+    UiEvent(kind: ueMouseMove, mouse: vec2(startX + 50.0'f32, y))]))
+  discard b.textField(text, "Name", state)
+  require(state.selectionActive and state.selectionAnchor != state.cursorPos,
+    "press, drag and release within one frame must select text")
+  let cursor = state.cursorPos
+  b.endUiFrame(buildRenderCommands = false)
+  require(cursor > 0, "dragging should move the cursor")
+
+proc testTextFieldPressAndReleaseInOneFrameFocuses() =
+  for withEvents in [false, true]:
+    var b = newBuilder(fixedMeasureText)
+    var text = "abcdef"
+    let state = TextFieldStorage()
+    discard b.beginUiFrame(200.0, 120.0)
+    discard b.textField(text, "Name", state)
+    b.endUiFrame(buildRenderCommands = false)
+    let fieldIndex = b.textFieldIndex()
+    let origin = b.absoluteNodePos(fieldIndex)
+    let padding = b.nodeStyle(fieldIndex)
+    let position = origin + vec2(padding.paddingX + 25.0'f32, padding.paddingY + 5.0'f32)
+    var input = UiInputSnapshot(mouse: position, mousePressed: {MouseLeft},
+      mouseReleased: {MouseLeft}, mouseClickCount: 1)
+    if withEvents:
+      input.events = @[UiEvent(kind: ueMouseDown, mouse: position, clickCount: 1),
+        UiEvent(kind: ueMouseUp, mouse: position, clickCount: 1)]
+    discard b.beginUiFrame(200.0, 120.0, input = input)
+    discard b.textField(text, "Name", state)
+    require(b.focusedNode == b.frame.nodes[fieldIndex].id and state.cursorPos > 0,
+      "a press and release in one frame must focus the text field and place the caret")
+    b.endUiFrame(buildRenderCommands = false)
+
 proc runTests() =
+  testTextFieldPressAndReleaseInOneFrameFocuses()
+  testTextFieldHandlesAllEventsOfAFrame()
+  testTextBoxHandlesAllEventsOfAFrame()
+  testTextFieldClickAndDragInOneFrame()
   testTerminalTextFieldIsOneRowHigh()
   testTextFieldKeyboardFocus()
   testTextFieldShowsFocus()

@@ -364,6 +364,55 @@ type
     nodeId*: UiNodeId
     parentScopeId*: UiNodeId
 
+  UiEventKind* = enum
+    ## Kinds of ordered input events. The first group comes from the backend; the
+    ## `ueClick`/`ueHover*` kinds are derived by the builder from pointer events.
+    ueMouseMove, ueMouseDown, ueMouseUp, ueWheel, ueKeyDown, ueKeyRepeat, ueKeyUp,
+    ueText, ueFocusLost, ueClick, ueHoverBegin, ueHoverEnd
+
+  UiEventKinds* = set[UiEventKind]
+
+  UiEvent* = object
+    ## One input event in frame order. Backends append these to `UiInputSnapshot.events`;
+    ## the builder routes them to nodes (target + bubbling path) and tracks `handled`.
+    kind*: UiEventKind
+    mouse*: Vec2
+      ## Pointer position when the event happened.
+    delta*: Vec2
+      ## Movement for `ueMouseMove`, scroll amount for `ueWheel`.
+    button*: UiMouseButton
+      ## Button for mouse events and `ueClick`.
+    key*: UiKey
+      ## Key for keyboard events.
+    mods*: UiModifiers
+      ## Modifiers held when the event happened.
+    clickCount*: uint8
+      ## Consecutive click count for left-button down/click events.
+    text*: string
+      ## Committed text for `ueText`.
+    captured*: bool
+      ## Pointer event routed to the node a held button went down on (pointer capture).
+    handled*: bool
+      ## Set once a handler consumed the event; it no longer bubbles or can be polled.
+    target*: UiNodeId
+      ## Node the event was routed to (hit node, pressed node while captured, or focused node).
+    path*: seq[UiNodeId]
+      ## Bubbling order: `target` first, then its ancestors up to the root.
+
+  UiEventMode* = enum
+    ## When registered event handlers run relative to building the frame.
+    emDuringBuild
+      ## Handlers run when their node ends, so they see this frame's layout.
+    emPreBuild
+      ## Handlers run in `beginUiFrame` against the previous frame's tree, before building.
+
+  UiEventHandler* = proc(ev: var UiEvent): bool {.closure, gcsafe, raises: [].}
+    ## Returns true when the event was handled (stops bubbling).
+
+  UiEventHandlerEntry* = object
+    kinds*: UiEventKinds
+    handler*: UiEventHandler
+
   UiInputSnapshot* = object
     ## Raw input for a single frame, fed into `beginUiFrame`. `computeFrameInteraction`
     ## uses it (against the previous frame's node positions) to produce `UiFrameOutput`.
@@ -397,6 +446,9 @@ type
       ## Logical controller/D-pad navigation pressed this frame.
     textInput*: string
       ## Committed text typed this frame (for text fields).
+    events*: seq[UiEvent]
+      ## Every input event of this frame in order. The aggregate fields above stay
+      ## populated for state queries; events preserve ordering and repeats.
     externalDragActive*: bool
       ## An OS drag-and-drop operation from another application is over the
       ## window. Its payload is unknown until it is dropped. `mouse` should
@@ -672,6 +724,8 @@ type
       ## Accumulated wall-clock time of the UI session.
     input*: UiInputSnapshot
       ## Raw input for this frame.
+    eventMode*: UiEventMode
+      ## When registered event handlers run; see `UiEventMode`.
 
   UiRenderCommandKind* = enum
     ## Kind of draw operation an `UiRenderCommand` represents. The renderer interprets
@@ -1113,6 +1167,14 @@ type
     focusChangedByKeyboard: bool
       ## Whether Tab or directional keyboard navigation changed focus this frame.
     nextFrameActions: seq[UiNextFrameAction]
+    eventHandlers: Table[uint64, seq[UiEventHandlerEntry]]
+      ## Handlers registered while building the current frame, keyed by node ID.
+    uiEvents: seq[UiEvent]
+      ## This frame's events with routing info, resolved in `beginUiFrame`.
+    eventHoverId: UiNodeId
+      ## Node under the pointer after the last routed event (carried across frames).
+    eventPressedIds: array[UiMouseButton, UiNodeId]
+      ## Node each button went down on; receives moves/releases while held (pointer capture).
     pendingSemanticRequests: seq[UiSemanticRequest]
     semanticRequests: seq[UiSemanticRequest]
     semanticRequestConsumed: seq[bool]
@@ -4066,6 +4128,243 @@ proc dragReleased*(b: UiBuilder): bool =
     return b.frameCtx.input.externalDropped
   return MouseLeft in b.frameCtx.input.mouseReleased
 
+proc eventPath(b: UiBuilder, nodeId: UiNodeId): seq[UiNodeId] =
+  ## Target-to-root chain in the (previous) frame; just `[nodeId]` if the node no longer exists.
+  result = @[nodeId]
+  let index = b.currentNodeIndex(nodeId)
+  if index < 0 or index >= b.frame.nodes.len:
+    return
+  result.setLen(0)
+  var cur = index
+  var remaining = b.frame.nodes.len
+  while cur >= 0 and cur < b.frame.nodes.len and remaining > 0:
+    result.add b.frame.nodes[cur].id
+    cur = int(b.frame.nodes[cur].parent)
+    dec remaining
+
+proc eventBubbles(kind: UiEventKind): bool {.inline.} =
+  kind notin {ueHoverBegin, ueHoverEnd}
+
+proc addRoutedEvent(b: var UiBuilder, ev: UiEvent, target: UiNodeId) =
+  var routed = ev
+  routed.handled = false
+  routed.target = target
+  routed.path =
+    if target == noneNodeId(): @[]
+    else: b.eventPath(target)
+  b.uiEvents.add routed
+
+proc synthesizedEvents(input: UiInputSnapshot): seq[UiEvent] =
+  ## Events for snapshots that only carry aggregate state (hand-built snapshots or
+  ## frames without backend events). Order: pointer move/held, button transitions,
+  ## key transitions, then text.
+  result = @[]
+  let heldOnly = input.mouseDown - input.mousePressed
+  if input.mouseDelta.x != 0.0'f32 or input.mouseDelta.y != 0.0'f32 or heldOnly != {}:
+    result.add UiEvent(kind: ueMouseMove, mouse: input.mouse, delta: input.mouseDelta,
+      mods: input.modsDown)
+  for button in input.mousePressed:
+    result.add UiEvent(kind: ueMouseDown, mouse: input.mouse, button: button,
+      clickCount: (if button == MouseLeft: input.mouseClickCount else: 0'u8),
+      mods: input.modsDown)
+  for button in input.mouseReleased:
+    result.add UiEvent(kind: ueMouseUp, mouse: input.mouse, button: button, mods: input.modsDown)
+  for key in input.keysPressed:
+    result.add UiEvent(kind: ueKeyDown, mouse: input.mouse, key: key, mods: input.modsDown)
+  for key in input.keysRepeated:
+    result.add UiEvent(kind: ueKeyRepeat, mouse: input.mouse, key: key, mods: input.modsDown)
+  for key in input.keysReleased:
+    result.add UiEvent(kind: ueKeyUp, mouse: input.mouse, key: key, mods: input.modsDown)
+  if input.textInput.len > 0:
+    result.add UiEvent(kind: ueText, mouse: input.mouse, text: input.textInput, mods: input.modsDown)
+
+proc resolveEvents(b: var UiBuilder, input: UiInputSnapshot) =
+  ## Routes this frame's events against the previous frame's tree, in order:
+  ## picks targets and bubbling paths, tracks pointer capture and hover, and
+  ## derives click and hover events. Also keeps press/click output correct when
+  ## the pointer moved after the click within the same frame.
+  b.uiEvents.setLen(0)
+  if b.frame.nodes.len == 0:
+    return
+
+  var hitX = -1.0e30'f32
+  var hitY = -1.0e30'f32
+  var hitId = noneNodeId()
+  var leftPress, leftClick, rightPress, rightClick = noneNodeId()
+  var leftClickCount = 0'u8
+  var leftPressCount = 0'u8
+
+  let source = if input.events.len > 0: input.events else: input.synthesizedEvents()
+  for src in source:
+    case src.kind
+    of ueMouseMove, ueMouseDown, ueMouseUp, ueWheel:
+      if src.mouse.x != hitX or src.mouse.y != hitY:
+        hitX = src.mouse.x
+        hitY = src.mouse.y
+        var ts = @[identityAffine2()]
+        var inv = @[identityAffine2()]
+        let idx = b.pickHoveredIndex(0, 0, 0, hitX, hitY, ts, inv)
+        hitId = if idx >= 0 and idx < b.frame.nodes.len: b.frame.nodes[idx].id else: noneNodeId()
+      if hitId != b.eventHoverId:
+        if b.eventHoverId != noneNodeId():
+          b.addRoutedEvent(UiEvent(kind: ueHoverEnd, mouse: src.mouse, mods: src.mods), b.eventHoverId)
+        if hitId != noneNodeId():
+          b.addRoutedEvent(UiEvent(kind: ueHoverBegin, mouse: src.mouse, mods: src.mods), hitId)
+        b.eventHoverId = hitId
+
+      case src.kind
+      of ueMouseDown:
+        b.eventPressedIds[src.button] = hitId
+        if src.button == MouseLeft:
+          leftPress = hitId
+          leftPressCount = src.clickCount
+        elif src.button == MouseRight:
+          rightPress = hitId
+        b.addRoutedEvent(src, hitId)
+      of ueMouseUp:
+        let pressed = b.eventPressedIds[src.button]
+        var release = src
+        release.captured = pressed != noneNodeId()
+        b.addRoutedEvent(release, if pressed != noneNodeId(): pressed else: hitId)
+        if pressed != noneNodeId() and pressed == hitId:
+          var click = src
+          click.kind = ueClick
+          b.addRoutedEvent(click, hitId)
+          if src.button == MouseLeft:
+            leftClick = hitId
+            leftClickCount = if leftPress == hitId: leftPressCount else: src.clickCount
+          elif src.button == MouseRight:
+            rightClick = hitId
+        b.eventPressedIds[src.button] = noneNodeId()
+      of ueMouseMove:
+        var target = hitId
+        var move = src
+        for button in UiMouseButton:
+          if b.eventPressedIds[button] != noneNodeId():
+            target = b.eventPressedIds[button]
+            move.captured = true
+            break
+        b.addRoutedEvent(move, target)
+      else:
+        b.addRoutedEvent(src, hitId)
+    of ueKeyDown, ueKeyRepeat, ueKeyUp, ueText:
+      b.addRoutedEvent(src, if b.focusedNode != noneNodeId(): b.focusedNode else: rootNodeId())
+    of ueFocusLost:
+      for button in UiMouseButton:
+        b.eventPressedIds[button] = noneNodeId()
+      b.addRoutedEvent(src, if b.focusedNode != noneNodeId(): b.focusedNode else: rootNodeId())
+    of ueClick, ueHoverBegin, ueHoverEnd:
+      discard # derived kinds are generated above, never taken from the backend
+
+  if leftPress != noneNodeId() and b.frameOutput.pressedId != leftPress:
+    b.frameOutput.pressedId = leftPress
+    b.frameOutput.pressedIndex = b.currentNodeIndex(leftPress)
+    b.frameOutput.pressedClickCount = leftPressCount
+  if leftClick != noneNodeId() and b.frameOutput.clickedId != leftClick:
+    b.frameOutput.clickedId = leftClick
+    b.frameOutput.clickedIndex = b.currentNodeIndex(leftClick)
+    b.frameOutput.clickedClickCount = leftClickCount
+  if rightPress != noneNodeId() and b.frameOutput.rightPressedId != rightPress:
+    b.frameOutput.rightPressedId = rightPress
+    b.frameOutput.rightPressedIndex = b.currentNodeIndex(rightPress)
+  if rightClick != noneNodeId() and b.frameOutput.rightClickedId != rightClick:
+    b.frameOutput.rightClickedId = rightClick
+    b.frameOutput.rightClickedIndex = b.currentNodeIndex(rightClick)
+
+proc dispatchEventToNode(b: var UiBuilder, eventIndex: int, nodeId: UiNodeId) =
+  if b.uiEvents[eventIndex].handled:
+    return
+  let entries = b.eventHandlers.getOrDefault(nodeId.uint64, @[])
+  for entry in entries:
+    if b.uiEvents[eventIndex].kind in entry.kinds and entry.handler != nil:
+      if entry.handler(b.uiEvents[eventIndex]):
+        b.uiEvents[eventIndex].handled = true
+        return
+
+proc dispatchPreBuildEvents(b: var UiBuilder) =
+  ## Runs handlers registered during the previous build, bubbling target-to-root.
+  if b.eventHandlers.len == 0:
+    return
+  for i in 0 ..< b.uiEvents.len:
+    let count = if b.uiEvents[i].kind.eventBubbles(): b.uiEvents[i].path.len
+      else: min(1, b.uiEvents[i].path.len)
+    for p in 0 ..< count:
+      let nodeId = b.uiEvents[i].path[p]
+      b.dispatchEventToNode(i, nodeId)
+      if b.uiEvents[i].handled:
+        break
+
+proc dispatchEndNodeEvents(b: var UiBuilder, nodeId: UiNodeId) =
+  ## `emDuringBuild`: children end before parents, so this yields bubbling order.
+  if b.frameCtx.eventMode != emDuringBuild or b.uiEvents.len == 0 or
+      not b.eventHandlers.hasKey(nodeId.uint64):
+    return
+  for i in 0 ..< b.uiEvents.len:
+    if b.uiEvents[i].handled or b.uiEvents[i].path.len == 0:
+      continue
+    var onPath = b.uiEvents[i].path[0] == nodeId
+    if not onPath and b.uiEvents[i].kind.eventBubbles():
+      onPath = nodeId in b.uiEvents[i].path
+    if onPath:
+      b.dispatchEventToNode(i, nodeId)
+
+proc onEvent*(b: var UiBuilder, kinds: UiEventKinds, handler: UiEventHandler): var UiBuilder {.discardable.} =
+  ## Register an event handler on the current node. Events whose path includes this
+  ## node reach it after its descendants (bubbling) unless one of them returned true.
+  ## Hover events are not bubbled. Timing depends on `UiFrameContext.eventMode`.
+  if handler != nil and b.stack.len > 0:
+    b.eventHandlers.mgetOrPut(b.currentNode.id.uint64, @[]).add(
+      UiEventHandlerEntry(kinds: kinds, handler: handler))
+  b
+
+proc onClick*(b: var UiBuilder, handler: UiEventHandler,
+    button: UiMouseButton = MouseLeft): var UiBuilder {.discardable.} =
+  ## Handle clicks (press and release on this node or a descendant) of `button`.
+  if handler == nil:
+    return b
+  b.onEvent({ueClick}, proc(ev: var UiEvent): bool {.closure, gcsafe, raises: [].} =
+    ev.button == button and handler(ev))
+
+proc onKey*(b: var UiBuilder, key: UiKey, handler: UiEventHandler,
+    includeRepeats: bool = false): var UiBuilder {.discardable.} =
+  ## Handle key presses while this node, or a descendant of it, has keyboard focus.
+  if handler == nil:
+    return b
+  let kinds = if includeRepeats: {ueKeyDown, ueKeyRepeat} else: {ueKeyDown}
+  b.onEvent(kinds, proc(ev: var UiEvent): bool {.closure, gcsafe, raises: [].} =
+    ev.key == key and handler(ev))
+
+proc onHover*(b: var UiBuilder, handler: UiEventHandler): var UiBuilder {.discardable.} =
+  ## Handle `ueHoverBegin` / `ueHoverEnd` for exactly this node (no bubbling).
+  b.onEvent({ueHoverBegin, ueHoverEnd}, handler)
+
+proc onWheel*(b: var UiBuilder, handler: UiEventHandler): var UiBuilder {.discardable.} =
+  ## Handle scroll wheel events over this node or a descendant.
+  b.onEvent({ueWheel}, handler)
+
+iterator frameEvents*(b: UiBuilder): UiEvent =
+  ## All routed events of this frame in order, including handled ones.
+  for i in 0 ..< b.uiEvents.len:
+    yield b.uiEvents[i]
+
+proc pollEvent*(b: var UiBuilder, kinds: UiEventKinds, ev: var UiEvent): bool =
+  ## During the build: take the next unhandled event of `kinds` whose path includes
+  ## the current node, mark it handled, and return a copy in `ev`.
+  if b.stack.len == 0:
+    return false
+  let nodeId = b.currentNode.id
+  for i in 0 ..< b.uiEvents.len:
+    if b.uiEvents[i].handled or b.uiEvents[i].kind notin kinds or b.uiEvents[i].path.len == 0:
+      continue
+    var onPath = b.uiEvents[i].path[0] == nodeId
+    if not onPath and b.uiEvents[i].kind.eventBubbles():
+      onPath = nodeId in b.uiEvents[i].path
+    if onPath:
+      b.uiEvents[i].handled = true
+      ev = b.uiEvents[i]
+      return true
+  false
+
 proc beginUiFrame*(b: var UiBuilder, ctx: UiFrameContext): var UiBuilder {.discardable.} =
   ## Start a new UI frame. Computes interactions from previous frame, resets frame state, and creates the root node.
   prof("beginUiFrame")
@@ -4081,6 +4380,10 @@ proc beginUiFrame*(b: var UiBuilder, ctx: UiFrameContext): var UiBuilder {.disca
   b.dragData.canDrop = false
   b.externalDropConsumed = false
   b.syncExternalDrag(ctx.input)
+  b.resolveEvents(ctx.input)
+  if ctx.eventMode == emPreBuild:
+    b.dispatchPreBuildEvents()
+  b.eventHandlers.clear()
 
   for i in 0 ..< b.animations.len:
     inc b.animations[i].unchangedFrames
@@ -4250,6 +4553,7 @@ proc endNode*(b: var UiBuilder): var UiBuilder {.discardable.} =
     b.clampNodeSize(b.currentNode)
     b.updateParentAfterChildEnd(b.currentNode)
     b.traceUiNode("endNode", idx)
+    b.dispatchEndNodeEvents(b.currentNode.id)
 
     if NodeStorageParent in b.currentNode.flags:
       assert b.storageParentStack.len > 0
@@ -8232,6 +8536,17 @@ proc wasHeld*(b: UiBuilder, idx: int, includeChildren: bool = false): bool =
   ## Check if the node at idx was pressed.
   return b.wasHeld(b.frame.nodes[idx].addr, includeChildren, idx)
 
+proc holdPointer*(b: UiBuilder): Vec2 =
+  ## Pointer position for hold-style widgets such as scrollbar tracks. A press and release
+  ## within one frame leaves no held state, so this is the position of the press then.
+  let input = b.frameCtx.input
+  if MouseLeft in input.mouseDown:
+    return input.mouse
+  for i in countdown(b.uiEvents.high, 0):
+    if b.uiEvents[i].kind == ueMouseDown and b.uiEvents[i].button == MouseLeft:
+      return b.uiEvents[i].mouse
+  input.mouse
+
 proc wasPressed*(b: UiBuilder, nodeId: UiNodeId, includeChildren: bool = false, indexHint: int = -1): bool =
   ## Check if the given node was pressed.
   if nodeId == b.previousOutput.pressedId:
@@ -8252,6 +8567,12 @@ proc wasPressed*(b: UiBuilder, includeChildren: bool = false): bool =
 proc wasPressed*(b: UiBuilder, idx: int, includeChildren: bool = false): bool =
   ## Check if the node at idx was pressed.
   return b.wasPressed(b.frame.nodes[idx].addr, includeChildren, idx)
+
+proc wasGrabbed*(b: UiBuilder, idx: int, includeChildren: bool = false): bool =
+  ## The left button is held on the node, or went down on it this frame (even if it was also
+  ## released this frame). Use for track-style widgets that react to the pointer position.
+  (MouseLeft in b.frameCtx.input.mouseDown and b.wasHeld(idx, includeChildren)) or
+    b.wasPressed(idx, includeChildren)
 
 proc wasClicked*(b: UiBuilder, nodeId: UiNodeId, includeChildren: bool = false, indexHint: int = -1): bool =
   ## Check if the given node was clicked.

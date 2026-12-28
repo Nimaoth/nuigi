@@ -1093,7 +1093,7 @@ proc dynamicVirtualList*(b: var UiBuilder,
       let input = b.frameCtx.input
       let draggingThumb = thumbIndex >= 0 and MouseLeft in input.mouseDown and
         b.wasHeld(thumbIndex, includeChildren = true)
-      let draggingTrack = MouseLeft in input.mouseDown and b.wasHeld(trackIndex)
+      let draggingTrack = b.wasGrabbed(trackIndex)
       if draggingThumb and thumbTravel > 0.0'f32:
         storage.cancelScrollAnimation()
         let scrollDelta = input.mouseDelta.y / thumbTravel * scrollRange
@@ -1103,7 +1103,7 @@ proc dynamicVirtualList*(b: var UiBuilder,
         let trackId = b.nodes[trackIndex].id
         let trackPos = b.absoluteNodePosPrev(trackId, trackIndex)
         let pointerNorm = clamp(
-          (input.mouse.y - trackPos.y - thumbHeight * 0.5'f32) / thumbTravel,
+          (b.holdPointer().y - trackPos.y - thumbHeight * 0.5'f32) / thumbTravel,
           0.0'f32, 1.0'f32)
         storage.scrollOffsetY = pointerNorm * scrollRange
 
@@ -1166,14 +1166,14 @@ proc dynamicVirtualList*(b: var UiBuilder,
         let travel = max(0.0'f32, b.nodes[trackIdx].size.x - b.nodes[thumbIdx].size.x)
         let rangeX = max(0.0'f32, storage.maxItemWidth - storage.viewportWidth)
         let input = b.frameCtx.input
-        if MouseLeft in input.mouseDown and travel > 0.0'f32:
-          if b.wasHeld(thumbIdx, includeChildren = true):
+        if travel > 0.0'f32:
+          if MouseLeft in input.mouseDown and b.wasHeld(thumbIdx, includeChildren = true):
             storage.scrollByX(input.mouseDelta.x / travel * rangeX)
-          elif b.wasHeld(trackIdx):
+          elif b.wasGrabbed(trackIdx):
             storage.pendingHorizontalRange = false
             let trackPos = b.absoluteNodePosPrev(b.nodes[trackIdx].id, trackIdx)
             storage.scrollOffsetX = clamp(
-              (input.mouse.x - trackPos.x - b.nodes[thumbIdx].size.x * 0.5'f32) / travel,
+              (b.holdPointer().x - trackPos.x - b.nodes[thumbIdx].size.x * 0.5'f32) / travel,
               0.0'f32, 1.0'f32) * rangeX
         if fitSizing:
           b.updateHorizontalScrollbar(viewportIndex, storage)

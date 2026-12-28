@@ -188,7 +188,6 @@ type
     themeEditor: ThemeEditor
     gamepad: DemoGamepadInput
     inputAccum: UiInputSnapshot
-    deferredEvents: seq[Event] ## Events that conflict with the current frame's input; replayed next tick.
     metrics: array[3, MetricHistory]
 
 proc textForRender(ui: var UiBuilder, textIndex: uint16):
@@ -284,6 +283,7 @@ proc beginInputFrame*(input: var UiInputSnapshot) =
   input.keysRepeated = {}
   input.navigationPressed = {}
   input.textInput.setLen(0)
+  input.events.setLen(0)
   if input.externalDropped:
     input.externalDropped = false
     input.droppedFiles.setLen(0)
@@ -294,6 +294,8 @@ proc accumulateSdlInput*(input: var UiInputSnapshot, event: Event) =
   of EVENT_MOUSE_MOTION:
     input.mouse = vec2(event.motion.x, event.motion.y)
     input.mouseDelta += vec2(event.motion.xrel, event.motion.yrel)
+    input.events.add UiEvent(kind: ueMouseMove, mouse: input.mouse,
+      delta: vec2(event.motion.xrel, event.motion.yrel), mods: input.modsDown)
   of EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP:
     input.mouse = vec2(event.button.x, event.button.y)
     if event.button.button notin 1'u8..3'u8:
@@ -306,25 +308,37 @@ proc accumulateSdlInput*(input: var UiInputSnapshot, event: Event) =
       input.mouseDown.incl button
       input.mousePressed.incl button
       if button == MouseLeft: input.mouseClickCount = event.button.clicks
+      input.events.add UiEvent(kind: ueMouseDown, mouse: input.mouse, button: button,
+        clickCount: event.button.clicks, mods: input.modsDown)
     else:
       input.mouseDown.excl button
       input.mouseReleased.incl button
+      input.events.add UiEvent(kind: ueMouseUp, mouse: input.mouse, button: button,
+        clickCount: event.button.clicks, mods: input.modsDown)
   of EVENT_MOUSE_WHEEL:
     let direction = if event.wheel.direction == MOUSEWHEEL_FLIPPED: -1.0'f32 else: 1.0'f32
     input.wheel += vec2(event.wheel.x, event.wheel.y) * direction
+    input.events.add UiEvent(kind: ueWheel, mouse: input.mouse,
+      delta: vec2(event.wheel.x, event.wheel.y) * direction, mods: input.modsDown)
   of EVENT_KEY_DOWN, EVENT_KEY_UP:
     let (found, key) = toUiKey(event.key.key)
+    input.modsDown = toUiModifiers(event.key.`mod`)
     if found:
       if event.`type` == EVENT_KEY_DOWN:
         input.keysDown.incl key
         if event.key.repeat: input.keysRepeated.incl key
         else: input.keysPressed.incl key
+        input.events.add UiEvent(kind: (if event.key.repeat: ueKeyRepeat else: ueKeyDown),
+          mouse: input.mouse, key: key, mods: input.modsDown)
       else:
         input.keysDown.excl key
         input.keysReleased.incl key
-    input.modsDown = toUiModifiers(event.key.`mod`)
+        input.events.add UiEvent(kind: ueKeyUp, mouse: input.mouse, key: key, mods: input.modsDown)
   of EVENT_TEXT_INPUT:
-    if event.text.text != nil: input.textInput.add($event.text.text)
+    if event.text.text != nil:
+      let text = $event.text.text
+      input.textInput.add text
+      input.events.add UiEvent(kind: ueText, mouse: input.mouse, text: text, mods: input.modsDown)
   of EVENT_DROP_BEGIN:
     # OS drag and drop: BEGIN, POSITION*, then (FILE | TEXT)* and COMPLETE on
     # drop, or a bare COMPLETE when the drag leaves the window or is cancelled.
@@ -336,6 +350,8 @@ proc accumulateSdlInput*(input: var UiInputSnapshot, event: Event) =
     input.externalDragActive = true
     let pos = vec2(event.drop.x, event.drop.y)
     input.mouseDelta += pos - input.mouse
+    input.events.add UiEvent(kind: ueMouseMove, mouse: pos, delta: pos - input.mouse,
+      mods: input.modsDown)
     input.mouse = pos
   of EVENT_DROP_FILE:
     if event.drop.data != nil: input.droppedFiles.add($event.drop.data)
@@ -345,44 +361,13 @@ proc accumulateSdlInput*(input: var UiInputSnapshot, event: Event) =
     input.externalDragActive = false
     input.externalDropped = input.droppedFiles.len > 0 or input.droppedTexts.len > 0
   of EVENT_WINDOW_FOCUS_LOST:
+    input.events.add UiEvent(kind: ueFocusLost, mouse: input.mouse)
     input.keysReleased = input.keysReleased + input.keysDown
     input.mouseReleased = input.mouseReleased + input.mouseDown
     input.keysDown = {}
     input.mouseDown = {}
     input.modsDown = {}
   else: discard
-
-proc conflictsWithFrame(input: UiInputSnapshot, event: Event): bool =
-  ## True if applying the event now would merge with earlier events of the same
-  ## frame in a way the UI can't observe (e.g. press and release in one frame).
-  case event.`type`
-  of EVENT_KEY_DOWN, EVENT_KEY_UP:
-    let (found, key) = toUiKey(event.key.key)
-    if not found: return false
-    if event.`type` == EVENT_KEY_DOWN:
-      if event.key.repeat: return key in input.keysPressed or key in input.keysReleased
-      return key in input.keysPressed or key in input.keysReleased or key in input.keysRepeated
-    return key in input.keysPressed
-  of EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP:
-    if event.button.button notin 1'u8..3'u8: return false
-    let button = case event.button.button
-      of 1: MouseLeft
-      of 2: MouseMiddle
-      else: MouseRight
-    if event.`type` == EVENT_MOUSE_BUTTON_DOWN:
-      return button in input.mousePressed or button in input.mouseReleased
-    return button in input.mousePressed
-  of EVENT_MOUSE_MOTION:
-    # Keep the pointer position at which a click happened.
-    return input.mousePressed != {} or input.mouseReleased != {}
-  else: return false
-
-proc isDeferrable(event: Event): bool =
-  # Events without pointers into SDL-owned memory, which stays valid only until the next poll.
-  case event.`type`
-  of EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP,
-      EVENT_MOUSE_MOTION, EVENT_MOUSE_WHEEL, EVENT_WINDOW_FOCUS_LOST: true
-  else: false
 
 proc requestRender*(app: var Sdl3App) =
   app.dirty = true
@@ -1258,24 +1243,10 @@ proc tick*(app: var Sdl3App): bool =
       app.inputAccum.beginInputFrame()
       app.gamepad.beginFrame()
       var event = Event()
-      var carried = move(app.deferredEvents)
-      app.deferredEvents = @[]
-      var carriedIndex = 0
-      while true:
-        let replaying = carriedIndex < carried.len
-        if replaying:
-          event = carried[carriedIndex]
-          inc carriedIndex
-        elif not pollEvent(event): break
-        else:
-          let eventWindow = getWindowFromEvent(event.addr)
-          if eventWindow != nil and eventWindow != app.window: continue
+      while pollEvent(event):
+        let eventWindow = getWindowFromEvent(event.addr)
+        if eventWindow != nil and eventWindow != app.window: continue
         hadEvents = true
-        # Once an event is deferred, later input events are too to keep order.
-        if event.isDeferrable and
-            (app.deferredEvents.len > 0 or app.inputAccum.conflictsWithFrame(event)):
-          app.deferredEvents.add(event)
-          continue
         if event.`type` == EVENT_QUIT:
           app.running = false
         elif event.`type` == EVENT_WINDOW_CLOSE_REQUESTED:
@@ -1297,7 +1268,6 @@ proc tick*(app: var Sdl3App): bool =
       if TrayQuit notin trayRequests and app.dispatchTrayActions():
         hadEvents = true
       app.syncTrayMenu()
-      if app.deferredEvents.len > 0: app.dirty = true
     if not app.running: return false
     app.input = app.inputAccum
     app.gamepad.applyToSnapshot(app.input)

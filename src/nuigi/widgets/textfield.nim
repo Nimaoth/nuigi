@@ -279,40 +279,124 @@ proc textField*(b: var UiBuilder, text: var string, hint: string = "",
       storage.selectionAnchor = text.graphemeBoundaryAtOrBefore(storage.selectionAnchor)
 
     let textStyle = b.themeTextStyle(UiStyleIndexTextFieldText)[]
-    if b.wasPressed(nodeId, includeChildren = true, indexHint = nodeIndex):
-      b.requestFocus()
-      let previousPos = b.absoluteNodePosPrev(nodeId, nodeIndex)
-      let style = b.themeStyle(UiStyleIndexTextField)[]
-      let pointerX = b.frameCtx.input.mouse.x - previousPos.x - style.paddingX +
-        storage.scrollOffsetX
-      storage.cursorPos = b.cursorPositionAtX(text, pointerX, textStyle)
-      case b.frameCtx.input.mouseClickCount
-      of 2:
-        text.selectWordAt(storage, storage.cursorPos)
-        storage.draggingSelection = false
-      of 3..uint8.high:
-        storage.selectionAnchor = 0
-        storage.cursorPos = text.len
-        storage.selectionActive = text.len > 0
-        storage.draggingSelection = false
+    # Enter/Escape clear focus after the frame's events so later events of the same frame still apply.
+    var blurRequested = false
+    var ev = UiEvent()
+    while b.pollEvent({ueMouseDown, ueMouseMove, ueMouseUp, ueKeyDown, ueKeyRepeat, ueText}, ev):
+      case ev.kind
+      of ueMouseDown:
+        if ev.button == MouseLeft:
+          b.requestFocus()
+          let previousPos = b.absoluteNodePosPrev(nodeId, nodeIndex)
+          let style = b.themeStyle(UiStyleIndexTextField)[]
+          let pointerX = ev.mouse.x - previousPos.x - style.paddingX + storage.scrollOffsetX
+          storage.cursorPos = b.cursorPositionAtX(text, pointerX, textStyle)
+          case ev.clickCount
+          of 2:
+            text.selectWordAt(storage, storage.cursorPos)
+            storage.draggingSelection = false
+          of 3..uint8.high:
+            storage.selectionAnchor = 0
+            storage.cursorPos = text.len
+            storage.selectionActive = text.len > 0
+            storage.draggingSelection = false
+          else:
+            storage.selectionActive = false
+            storage.dragAnchor = storage.cursorPos
+            storage.draggingSelection = true
+      of ueMouseMove:
+        if ev.captured and b.isFocused() and storage.draggingSelection:
+          let previousPos = b.absoluteNodePosPrev(nodeId, nodeIndex)
+          let style = b.themeStyle(UiStyleIndexTextFieldFocused)[]
+          let pointerX = ev.mouse.x - previousPos.x - style.paddingX + storage.scrollOffsetX
+          storage.selectionAnchor = storage.dragAnchor
+          storage.selectionActive = true
+          storage.cursorPos = b.cursorPositionAtX(text, pointerX, textStyle)
+          if storage.selectionAnchor == storage.cursorPos:
+            storage.selectionActive = false
+      of ueMouseUp:
+        if ev.button == MouseLeft:
+          storage.draggingSelection = false
+      of ueText:
+        if b.isFocused():
+          text.insertText(storage, ev.text)
+      of ueKeyDown, ueKeyRepeat:
+        if b.isFocused():
+          let pressed = ev.kind == ueKeyDown
+          let primaryModifier = ModControl in ev.mods or ModSuper in ev.mods
+          let selecting = ModShift in ev.mods
+          case ev.key
+          of KeyA:
+            if primaryModifier and pressed:
+              storage.selectionAnchor = 0
+              storage.selectionActive = true
+              storage.cursorPos = text.len
+          of KeyC:
+            if primaryModifier and pressed and storage.hasSelection and b.writeClipboardFn != nil:
+              let selected = storage.selectionRange
+              discard b.writeClipboardFn(text[selected.first ..< selected.last])
+          of KeyX:
+            if primaryModifier and pressed and storage.hasSelection and b.writeClipboardFn != nil:
+              let selected = storage.selectionRange
+              if b.writeClipboardFn(text[selected.first ..< selected.last]):
+                discard text.deleteSelection(storage)
+          of KeyV:
+            if primaryModifier and pressed and b.readClipboardFn != nil:
+              text.insertText(storage, b.readClipboardFn())
+          of KeyLeft:
+            if not selecting and storage.hasSelection:
+              let selected = storage.selectionRange
+              storage.moveCursor(selected.first, false)
+            else:
+              let target = if primaryModifier:
+                text.previousWordBoundary(storage.cursorPos)
+              else:
+                text.previousGraphemeBoundary(storage.cursorPos)
+              storage.moveCursor(target, selecting)
+          of KeyRight:
+            if not selecting and storage.hasSelection:
+              let selected = storage.selectionRange
+              storage.moveCursor(selected.last, false)
+            else:
+              let target = if primaryModifier:
+                text.nextWordBoundary(storage.cursorPos)
+              else:
+                text.nextGraphemeBoundary(storage.cursorPos)
+              storage.moveCursor(target, selecting)
+          of KeyHome:
+            storage.moveCursor(0, selecting)
+          of KeyEnd:
+            storage.moveCursor(text.len, selecting)
+          of KeyBackspace:
+            if not text.deleteSelection(storage) and storage.cursorPos > 0:
+              let first = if primaryModifier:
+                text.previousWordBoundary(storage.cursorPos)
+              else:
+                text.previousGraphemeBoundary(storage.cursorPos)
+              text.replaceRange(first, storage.cursorPos, "")
+              storage.cursorPos = first
+          of KeyDelete:
+            if not text.deleteSelection(storage) and storage.cursorPos < text.len:
+              let last = if primaryModifier:
+                text.nextWordBoundary(storage.cursorPos)
+              else:
+                text.nextGraphemeBoundary(storage.cursorPos)
+              text.replaceRange(storage.cursorPos, last, "")
+          of KeyEscape:
+            if pressed:
+              storage.selectionActive = false
+              blurRequested = true
+          of KeyEnter:
+            if pressed:
+              storage.selectionActive = false
+              blurRequested = true
+              submitted = true
+          else:
+            discard
       else:
-        storage.selectionActive = false
-        storage.dragAnchor = storage.cursorPos
-        storage.draggingSelection = true
-    elif b.isFocused() and MouseLeft in b.frameCtx.input.mouseDown and
-        storage.draggingSelection and
-        b.wasHeld(nodeId, includeChildren = true, indexHint = nodeIndex):
-      let previousPos = b.absoluteNodePosPrev(nodeId, nodeIndex)
-      let style = b.themeStyle(UiStyleIndexTextFieldFocused)[]
-      let pointerX = b.frameCtx.input.mouse.x - previousPos.x - style.paddingX +
-        storage.scrollOffsetX
-      storage.selectionAnchor = storage.dragAnchor
-      storage.selectionActive = true
-      storage.cursorPos = b.cursorPositionAtX(text, pointerX, textStyle)
-      if storage.selectionAnchor == storage.cursorPos:
-        storage.selectionActive = false
-    elif MouseLeft notin b.frameCtx.input.mouseDown:
-      storage.draggingSelection = false
+        discard
+    if blurRequested:
+      b.clearFocus()
 
     let isFocused = b.isFocused()
 
@@ -320,80 +404,6 @@ proc textField*(b: var UiBuilder, text: var string, hint: string = "",
     discard b.focusHighlight()
     discard b.fitX().fitY()
     discard b.fillBackground()
-
-    let input = b.frameCtx.input
-
-    if isFocused:
-      let primaryModifier = ModControl in input.modsDown or ModSuper in input.modsDown
-      let selecting = ModShift in input.modsDown
-
-      if primaryModifier and KeyA in input.keysPressed:
-        storage.selectionAnchor = 0
-        storage.selectionActive = true
-        storage.cursorPos = text.len
-      if primaryModifier and KeyC in input.keysPressed and storage.hasSelection and
-          b.writeClipboardFn != nil:
-        let selected = storage.selectionRange
-        discard b.writeClipboardFn(text[selected.first ..< selected.last])
-      if primaryModifier and KeyX in input.keysPressed and storage.hasSelection and
-          b.writeClipboardFn != nil:
-        let selected = storage.selectionRange
-        if b.writeClipboardFn(text[selected.first ..< selected.last]):
-          discard text.deleteSelection(storage)
-      if primaryModifier and KeyV in input.keysPressed and b.readClipboardFn != nil:
-        text.insertText(storage, b.readClipboardFn())
-
-      if KeyLeft in input.keysPressed or KeyLeft in input.keysRepeated:
-        if not selecting and storage.hasSelection:
-          let selected = storage.selectionRange
-          storage.moveCursor(selected.first, false)
-        else:
-          let target = if primaryModifier:
-            text.previousWordBoundary(storage.cursorPos)
-          else:
-            text.previousGraphemeBoundary(storage.cursorPos)
-          storage.moveCursor(target, selecting)
-      if KeyRight in input.keysPressed or KeyRight in input.keysRepeated:
-        if not selecting and storage.hasSelection:
-          let selected = storage.selectionRange
-          storage.moveCursor(selected.last, false)
-        else:
-          let target = if primaryModifier:
-            text.nextWordBoundary(storage.cursorPos)
-          else:
-            text.nextGraphemeBoundary(storage.cursorPos)
-          storage.moveCursor(target, selecting)
-      if KeyHome in input.keysPressed or KeyHome in input.keysRepeated:
-        storage.moveCursor(0, selecting)
-      if KeyEnd in input.keysPressed or KeyEnd in input.keysRepeated:
-        storage.moveCursor(text.len, selecting)
-
-      if KeyBackspace in input.keysPressed or KeyBackspace in input.keysRepeated:
-        if not text.deleteSelection(storage) and storage.cursorPos > 0:
-          let first = if primaryModifier:
-            text.previousWordBoundary(storage.cursorPos)
-          else:
-            text.previousGraphemeBoundary(storage.cursorPos)
-          text.replaceRange(first, storage.cursorPos, "")
-          storage.cursorPos = first
-      if KeyDelete in input.keysPressed or KeyDelete in input.keysRepeated:
-        if not text.deleteSelection(storage) and storage.cursorPos < text.len:
-          let last = if primaryModifier:
-            text.nextWordBoundary(storage.cursorPos)
-          else:
-            text.nextGraphemeBoundary(storage.cursorPos)
-          text.replaceRange(storage.cursorPos, last, "")
-
-      if input.textInput.len > 0:
-        text.insertText(storage, input.textInput)
-
-      if KeyEscape in input.keysPressed:
-        storage.selectionActive = false
-        b.clearFocus()
-      if KeyEnter in input.keysPressed:
-        storage.selectionActive = false
-        b.clearFocus()
-        submitted = true
 
     var semanticRequest = default(UiSemanticRequest)
     while b.takeSemanticRequest(nodeId, {SemanticSetTextValue}, semanticRequest):
@@ -748,50 +758,198 @@ proc textBox*(b: var UiBuilder, text: var string, hint: string = "",
     elif hint.len > 0:
       discard b.semanticLabel(hint)
 
-    if b.wasPressed(nodeId, includeChildren = true, indexHint = nodeIndex):
-      let wasFocused = b.isFocused()
-      b.requestFocus()
-      storage.boxManualScroll = false
-      let pos = b.absoluteNodePosPrev(nodeId, nodeIndex)
-      let style = b.themeStyle(if wasFocused: UiStyleIndexTextFieldFocused else: UiStyleIndexTextField)[]
-      let hit = b.textBoxPositionAt(text, lines,
-        b.frameCtx.input.mouse.x - pos.x - style.paddingX + storage.scrollOffsetX,
-        b.frameCtx.input.mouse.y - pos.y - style.paddingY + storage.scrollOffsetY,
-        lineHeight, textStyle)
-      storage.cursorPos = hit.position
-      storage.boxAtLineEnd = hit.atLineEnd
-      storage.boxHasPreferredX = false
-      case b.frameCtx.input.mouseClickCount
-      of 2:
-        text.selectWordAt(storage, storage.cursorPos)
-        storage.boxAtLineEnd = false
-        storage.draggingSelection = false
-      of 3..uint8.high:
-        storage.selectionAnchor = 0
-        storage.cursorPos = text.len
-        storage.selectionActive = text.len > 0
-        storage.boxAtLineEnd = false
-        storage.draggingSelection = false
+    # Enter/Escape clear focus after the frame's events so later events of the same frame still apply.
+    var blurRequested = false
+    let oldText = text
+    var linesText = text
+    var enterActive = false
+    var enterMods: UiModifiers = {}
+    var newlineText = false
+    for pending in b.frameEvents():
+      if pending.handled or nodeId notin pending.path:
+        continue
+      if pending.kind in {ueKeyDown, ueKeyRepeat} and pending.key == KeyEnter:
+        enterActive = true
+        enterMods = pending.mods
+      elif pending.kind == ueText and ('\n' in pending.text or '\r' in pending.text):
+        newlineText = true
+    let enterAction = if ModControl in enterMods or ModSuper in enterMods: ctrlEnterBehavior
+      elif ModShift in enterMods: shiftEnterBehavior else: enterBehavior
+
+    var ev = UiEvent()
+    while b.pollEvent({ueMouseDown, ueMouseMove, ueMouseUp, ueKeyDown, ueKeyRepeat, ueText}, ev):
+      case ev.kind
+      of ueMouseDown:
+        if ev.button == MouseLeft:
+          let wasFocused = b.isFocused()
+          b.requestFocus()
+          storage.boxManualScroll = false
+          let pos = b.absoluteNodePosPrev(nodeId, nodeIndex)
+          let style = b.themeStyle(if wasFocused: UiStyleIndexTextFieldFocused else: UiStyleIndexTextField)[]
+          let hit = b.textBoxPositionAt(text, lines,
+            ev.mouse.x - pos.x - style.paddingX + storage.scrollOffsetX,
+            ev.mouse.y - pos.y - style.paddingY + storage.scrollOffsetY,
+            lineHeight, textStyle)
+          storage.cursorPos = hit.position
+          storage.boxAtLineEnd = hit.atLineEnd
+          storage.boxHasPreferredX = false
+          case ev.clickCount
+          of 2:
+            text.selectWordAt(storage, storage.cursorPos)
+            storage.boxAtLineEnd = false
+            storage.draggingSelection = false
+          of 3..uint8.high:
+            storage.selectionAnchor = 0
+            storage.cursorPos = text.len
+            storage.selectionActive = text.len > 0
+            storage.boxAtLineEnd = false
+            storage.draggingSelection = false
+          else:
+            storage.selectionActive = false
+            storage.dragAnchor = storage.cursorPos
+            storage.draggingSelection = true
+      of ueMouseMove:
+        if ev.captured and b.isFocused() and storage.draggingSelection:
+          let pos = b.absoluteNodePosPrev(nodeId, nodeIndex)
+          let style = b.themeStyle(UiStyleIndexTextFieldFocused)[]
+          let hit = b.textBoxPositionAt(text, lines,
+            ev.mouse.x - pos.x - style.paddingX + storage.scrollOffsetX,
+            ev.mouse.y - pos.y - style.paddingY + storage.scrollOffsetY,
+            lineHeight, textStyle)
+          storage.cursorPos = hit.position
+          storage.boxAtLineEnd = hit.atLineEnd
+          storage.selectionAnchor = storage.dragAnchor
+          storage.selectionActive = storage.selectionAnchor != storage.cursorPos
+          storage.boxHasPreferredX = false
+      of ueMouseUp:
+        if ev.button == MouseLeft:
+          storage.draggingSelection = false
+      of ueText:
+        if b.isFocused():
+          let inserted = if enterActive and enterAction == TextBoxEnterBehavior.Submit:
+            ev.text.sanitizedSingleLine else: ev.text
+          if inserted.len > 0:
+            text.insertTextBoxText(storage, inserted)
+      of ueKeyDown, ueKeyRepeat:
+        if b.isFocused():
+          let pressed = ev.kind == ueKeyDown
+          let primary = ModControl in ev.mods or ModSuper in ev.mods
+          let selecting = ModShift in ev.mods
+          case ev.key
+          of KeyA:
+            if primary and pressed:
+              storage.selectionAnchor = 0
+              storage.cursorPos = text.len
+              storage.selectionActive = text.len > 0
+              storage.boxHasPreferredX = false
+              storage.boxAtLineEnd = false
+          of KeyC:
+            if primary and pressed and storage.hasSelection and b.writeClipboardFn != nil:
+              let selected = storage.selectionRange
+              discard b.writeClipboardFn(text[selected.first ..< selected.last])
+          of KeyX:
+            if primary and pressed and storage.hasSelection and b.writeClipboardFn != nil:
+              let selected = storage.selectionRange
+              if b.writeClipboardFn(text[selected.first ..< selected.last]):
+                discard text.deleteSelection(storage)
+          of KeyV:
+            if primary and pressed and b.readClipboardFn != nil:
+              text.insertTextBoxText(storage, b.readClipboardFn())
+          of KeyLeft:
+            let currentLine = lines.textBoxLineAt(storage.cursorPos, storage.boxAtLineEnd)
+            let crossWrap = not primary and not storage.boxAtLineEnd and currentLine > 0 and
+              lines[currentLine - 1].softBreak and storage.cursorPos == lines[currentLine].first and
+              (selecting or not storage.hasSelection)
+            let target = if crossWrap: storage.cursorPos
+              elif not selecting and storage.hasSelection: storage.selectionRange.first
+              elif primary: text.previousWordBoundary(storage.cursorPos)
+              else: text.previousTextBoxBoundary(storage.cursorPos)
+            storage.moveCursor(target, selecting)
+            storage.boxAtLineEnd = crossWrap
+            storage.boxHasPreferredX = false
+            storage.boxManualScroll = false
+          of KeyRight:
+            let crossWrap = not primary and storage.boxAtLineEnd and
+              (selecting or not storage.hasSelection)
+            let target = if crossWrap: storage.cursorPos
+              elif not selecting and storage.hasSelection: storage.selectionRange.last
+              elif primary: text.nextWordBoundary(storage.cursorPos)
+              else: text.nextTextBoxBoundary(storage.cursorPos)
+            storage.moveCursor(target, selecting)
+            storage.boxAtLineEnd = false
+            storage.boxHasPreferredX = false
+            storage.boxManualScroll = false
+          of KeyHome:
+            let lineIndex = lines.textBoxLineAt(storage.cursorPos, storage.boxAtLineEnd)
+            storage.moveCursor(if primary: 0 else: lines[lineIndex].first, selecting)
+            storage.boxAtLineEnd = false
+            storage.boxHasPreferredX = false
+            storage.boxManualScroll = false
+          of KeyEnd:
+            let lineIndex = lines.textBoxLineAt(storage.cursorPos, storage.boxAtLineEnd)
+            storage.moveCursor(if primary: text.len else: lines[lineIndex].last, selecting)
+            storage.boxAtLineEnd = not primary and lines[lineIndex].softBreak
+            storage.boxHasPreferredX = false
+            storage.boxManualScroll = false
+          of KeyUp, KeyDown:
+            let up = ev.key == KeyUp
+            storage.boxManualScroll = false
+            let current = lines.textBoxLineAt(storage.cursorPos, storage.boxAtLineEnd)
+            let currentLine = lines[current]
+            if not storage.boxHasPreferredX:
+              storage.boxPreferredX = b.measuredPrefixWidth(text.textBoxLineText(currentLine),
+                min(storage.cursorPos, currentLine.last) - currentLine.first, textStyle)
+              storage.boxHasPreferredX = true
+            let targetLine = clamp(current + (if up: -1 else: 1), 0, lines.high)
+            let line = lines[targetLine]
+            let target = line.first + b.cursorPositionAtX(text.textBoxLineText(line),
+              storage.boxPreferredX, textStyle)
+            storage.moveCursor(target, selecting)
+            storage.boxAtLineEnd = line.softBreak and target == line.last
+          of KeyBackspace:
+            if not text.deleteSelection(storage) and storage.cursorPos > 0:
+              let first = if primary: text.previousWordBoundary(storage.cursorPos)
+                else: text.previousTextBoxBoundary(storage.cursorPos)
+              text.replaceRange(first, storage.cursorPos, "")
+              storage.cursorPos = first
+          of KeyDelete:
+            if not text.deleteSelection(storage) and storage.cursorPos < text.len:
+              let last = if primary: text.nextWordBoundary(storage.cursorPos)
+                else: text.nextTextBoxBoundary(storage.cursorPos)
+              text.replaceRange(storage.cursorPos, last, "")
+          of KeyEnter:
+            let action = if primary: ctrlEnterBehavior
+              elif selecting: shiftEnterBehavior else: enterBehavior
+            case action
+            of TextBoxEnterBehavior.InsertNewline:
+              if not newlineText:
+                text.insertTextBoxText(storage, "\n")
+            of TextBoxEnterBehavior.Submit:
+              if pressed:
+                storage.selectionActive = false
+                storage.draggingSelection = false
+                blurRequested = true
+                if outcome != TextBoxResult.Cancelled:
+                  outcome = TextBoxResult.Submitted
+          of KeyEscape:
+            if pressed:
+              storage.selectionActive = false
+              storage.draggingSelection = false
+              blurRequested = true
+              outcome = TextBoxResult.Cancelled
+          else:
+            discard
       else:
-        storage.selectionActive = false
-        storage.dragAnchor = storage.cursorPos
-        storage.draggingSelection = true
-    elif b.isFocused() and MouseLeft in b.frameCtx.input.mouseDown and
-        storage.draggingSelection and
-        b.wasHeld(nodeId, includeChildren = true, indexHint = nodeIndex):
-      let pos = b.absoluteNodePosPrev(nodeId, nodeIndex)
-      let style = b.themeStyle(UiStyleIndexTextFieldFocused)[]
-      let hit = b.textBoxPositionAt(text, lines,
-        b.frameCtx.input.mouse.x - pos.x - style.paddingX + storage.scrollOffsetX,
-        b.frameCtx.input.mouse.y - pos.y - style.paddingY + storage.scrollOffsetY,
-        lineHeight, textStyle)
-      storage.cursorPos = hit.position
-      storage.boxAtLineEnd = hit.atLineEnd
-      storage.selectionAnchor = storage.dragAnchor
-      storage.selectionActive = storage.selectionAnchor != storage.cursorPos
-      storage.boxHasPreferredX = false
-    elif MouseLeft notin b.frameCtx.input.mouseDown:
-      storage.draggingSelection = false
+        discard
+      if text != linesText:
+        linesText = text
+        storage.boxHasPreferredX = false
+        storage.boxAtLineEnd = false
+        lines = b.textBoxVisualLines(text, wrap, inputWidth, textStyle)
+    if blurRequested:
+      b.clearFocus()
+    if text != oldText:
+      changed = true
 
     let focused = b.isFocused()
     discard b.styleIndex(if focused: UiStyleIndexTextFieldFocused else: UiStyleIndexTextField)
@@ -801,119 +959,6 @@ proc textBox*(b: var UiBuilder, text: var string, hint: string = "",
     else:
       discard b.fitX()
     let input = b.frameCtx.input
-    if focused:
-      let primary = ModControl in input.modsDown or ModSuper in input.modsDown
-      let selecting = ModShift in input.modsDown
-      let oldText = text
-      if primary and KeyA in input.keysPressed:
-        storage.selectionAnchor = 0
-        storage.cursorPos = text.len
-        storage.selectionActive = text.len > 0
-        storage.boxHasPreferredX = false
-        storage.boxAtLineEnd = false
-      if primary and KeyC in input.keysPressed and storage.hasSelection and b.writeClipboardFn != nil:
-        let selected = storage.selectionRange
-        discard b.writeClipboardFn(text[selected.first ..< selected.last])
-      if primary and KeyX in input.keysPressed and storage.hasSelection and b.writeClipboardFn != nil:
-        let selected = storage.selectionRange
-        if b.writeClipboardFn(text[selected.first ..< selected.last]):
-          discard text.deleteSelection(storage)
-      if primary and KeyV in input.keysPressed and b.readClipboardFn != nil:
-        text.insertTextBoxText(storage, b.readClipboardFn())
-
-      if KeyLeft in input.keysPressed or KeyLeft in input.keysRepeated:
-        let currentLine = lines.textBoxLineAt(storage.cursorPos, storage.boxAtLineEnd)
-        let crossWrap = not primary and not storage.boxAtLineEnd and currentLine > 0 and
-          lines[currentLine - 1].softBreak and storage.cursorPos == lines[currentLine].first and
-          (selecting or not storage.hasSelection)
-        let target = if crossWrap: storage.cursorPos
-          elif not selecting and storage.hasSelection: storage.selectionRange.first
-          elif primary: text.previousWordBoundary(storage.cursorPos)
-          else: text.previousTextBoxBoundary(storage.cursorPos)
-        storage.moveCursor(target, selecting)
-        storage.boxAtLineEnd = crossWrap
-        storage.boxHasPreferredX = false
-        storage.boxManualScroll = false
-      if KeyRight in input.keysPressed or KeyRight in input.keysRepeated:
-        let crossWrap = not primary and storage.boxAtLineEnd and
-          (selecting or not storage.hasSelection)
-        let target = if crossWrap: storage.cursorPos
-          elif not selecting and storage.hasSelection: storage.selectionRange.last
-          elif primary: text.nextWordBoundary(storage.cursorPos)
-          else: text.nextTextBoxBoundary(storage.cursorPos)
-        storage.moveCursor(target, selecting)
-        storage.boxAtLineEnd = false
-        storage.boxHasPreferredX = false
-        storage.boxManualScroll = false
-      lines = b.textBoxVisualLines(text, wrap, inputWidth, textStyle)
-      let lineIndex = lines.textBoxLineAt(storage.cursorPos, storage.boxAtLineEnd)
-      if KeyHome in input.keysPressed or KeyHome in input.keysRepeated:
-        storage.moveCursor(if primary: 0 else: lines[lineIndex].first, selecting)
-        storage.boxAtLineEnd = false
-        storage.boxHasPreferredX = false
-        storage.boxManualScroll = false
-      if KeyEnd in input.keysPressed or KeyEnd in input.keysRepeated:
-        storage.moveCursor(if primary: text.len else: lines[lineIndex].last, selecting)
-        storage.boxAtLineEnd = not primary and lines[lineIndex].softBreak
-        storage.boxHasPreferredX = false
-        storage.boxManualScroll = false
-      let up = KeyUp in input.keysPressed or KeyUp in input.keysRepeated
-      let down = KeyDown in input.keysPressed or KeyDown in input.keysRepeated
-      if up or down:
-        storage.boxManualScroll = false
-        let current = lines.textBoxLineAt(storage.cursorPos, storage.boxAtLineEnd)
-        let currentLine = lines[current]
-        if not storage.boxHasPreferredX:
-          storage.boxPreferredX = b.measuredPrefixWidth(text.textBoxLineText(currentLine),
-            min(storage.cursorPos, currentLine.last) - currentLine.first, textStyle)
-          storage.boxHasPreferredX = true
-        let targetLine = clamp(current + (if up: -1 else: 1), 0, lines.high)
-        let line = lines[targetLine]
-        let target = line.first + b.cursorPositionAtX(text.textBoxLineText(line),
-          storage.boxPreferredX, textStyle)
-        storage.moveCursor(target, selecting)
-        storage.boxAtLineEnd = line.softBreak and target == line.last
-
-      if KeyBackspace in input.keysPressed or KeyBackspace in input.keysRepeated:
-        if not text.deleteSelection(storage) and storage.cursorPos > 0:
-          let first = if primary: text.previousWordBoundary(storage.cursorPos)
-            else: text.previousTextBoxBoundary(storage.cursorPos)
-          text.replaceRange(first, storage.cursorPos, "")
-          storage.cursorPos = first
-      if KeyDelete in input.keysPressed or KeyDelete in input.keysRepeated:
-        if not text.deleteSelection(storage) and storage.cursorPos < text.len:
-          let last = if primary: text.nextWordBoundary(storage.cursorPos)
-            else: text.nextTextBoxBoundary(storage.cursorPos)
-          text.replaceRange(storage.cursorPos, last, "")
-      let enterPressed = KeyEnter in input.keysPressed
-      let enterActive = enterPressed or KeyEnter in input.keysRepeated
-      let enterAction = if primary: ctrlEnterBehavior
-        elif selecting: shiftEnterBehavior else: enterBehavior
-      if input.textInput.len > 0:
-        let inserted = if enterActive and enterAction == TextBoxEnterBehavior.Submit:
-          input.textInput.sanitizedSingleLine else: input.textInput
-        if inserted.len > 0:
-          text.insertTextBoxText(storage, inserted)
-      if enterActive:
-        case enterAction
-        of TextBoxEnterBehavior.InsertNewline:
-          if '\n' notin input.textInput and '\r' notin input.textInput:
-            text.insertTextBoxText(storage, "\n")
-        of TextBoxEnterBehavior.Submit:
-          if enterPressed:
-            storage.selectionActive = false
-            storage.draggingSelection = false
-            b.clearFocus()
-            outcome = TextBoxResult.Submitted
-      if text != oldText:
-        changed = true
-        storage.boxHasPreferredX = false
-        storage.boxAtLineEnd = false
-      if KeyEscape in input.keysPressed:
-        storage.selectionActive = false
-        storage.draggingSelection = false
-        b.clearFocus()
-        outcome = TextBoxResult.Cancelled
 
     var semanticRequest = default(UiSemanticRequest)
     while b.takeSemanticRequest(nodeId, {SemanticSetTextValue}, semanticRequest):
