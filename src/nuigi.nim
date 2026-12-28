@@ -7151,8 +7151,12 @@ proc sizeToParent*(b: var UiBuilder): var UiBuilder {.discardable.} =
     discard b.fitY()
   if not parentHasFillX and not parentHasFitX:
     b.currentNode.size.x = parent.size.x - nodeStyle.paddingX * 2
+    if SizeXKnown in parent.flags:
+      b.currentNode.flags.incl SizeXKnown
   if not parentHasFillY and not parentHasFitY:
     b.currentNode.size.y = parent.size.y - nodeStyle.paddingY * 2
+    if SizeYKnown in parent.flags:
+      b.currentNode.flags.incl SizeYKnown
   b
 
 proc sizeToParentAnim*(b: var UiBuilder): var UiBuilder {.discardable.} =
